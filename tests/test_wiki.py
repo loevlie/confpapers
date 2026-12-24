@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from urllib.parse import quote
 import requests
 
 from confpapers import cli, export, sources, wiki
@@ -54,6 +55,8 @@ def nothing_real(tmp_path, monkeypatch):
     """HOME, CONFPAPERS_HOME and Obsidian's vault list in tmp_path: no test reads or writes the real ones, or
     launches anything."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Windows looks here for ~
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home" / "AppData"))
     monkeypatch.setenv("CONFPAPERS_HOME", str(tmp_path / "cphome"))
     monkeypatch.setenv("CONFPAPERS_OBSIDIAN_CONFIG", str(tmp_path / "obsidian.json"))
     monkeypatch.delenv("CONFPAPERS_WIKI", raising=False)
@@ -76,7 +79,7 @@ def store(tmp_path, monkeypatch):
 
 
 def key(root: Path, pid: str) -> str:
-    return next(p.stem for p in (root / "papers").glob("*.md") if wiki.frontmatter(p.read_text())["id"] == pid)
+    return next(p.stem for p in (root / "papers").glob("*.md") if wiki.frontmatter(p.read_text(encoding="utf-8"))["id"] == pid)
 
 
 def yaml_subset(text: str) -> tuple[dict, str]:
@@ -106,29 +109,29 @@ def test_build_writes_notes_index_bib_log_and_schema(store, tmp_path):
     keys = re.findall(r"^@\w+\{(.*),$", export.as_bibtex(papers), re.M)  # the cite key rule export uses
     assert sorted(r.added) == sorted(keys) and r.papers == 4 and not (r.refreshed or r.edited or r.skipped)
     assert sorted(p.stem for p in (root / "papers").glob("*.md")) == sorted(keys)
-    assert sorted(wiki.bib_keys((root / "refs.bib").read_text())) == sorted(keys)
+    assert sorted(wiki.bib_keys((root / "refs.bib").read_text(encoding="utf-8"))) == sorted(keys)
     assert r.created == ["AGENTS.md", "CLAUDE.md", "log.md"] and (root / "wiki").is_dir()
     for p in papers:
-        meta, body = yaml_subset((root / "papers" / f"{key(root, p.id)}.md").read_text())
+        meta, body = yaml_subset((root / "papers" / f"{key(root, p.id)}.md").read_text(encoding="utf-8"))
         assert meta["cite_key"] == key(root, p.id) and meta["id"] == p.id and meta["tags"] == []
         assert isinstance(meta["year"], int) and isinstance(meta["authors"], list) and meta["venue"] == p.venue
         assert set(meta) == {"id", "title", "aliases", "authors", "venue", "year", "track", "presentation", "doi", "url",
                              "pdf", "code", "cite_key", "tags", "checksum"}
         assert meta["aliases"] == [wiki._plain(p.title)]
-    meta, body = yaml_subset((root / "papers" / f"{key(root, Q)}.md").read_text())
+    meta, body = yaml_subset((root / "papers" / f"{key(root, Q)}.md").read_text(encoding="utf-8"))
     assert meta["title"] == 'Quotes "Inside": A Study of \\Backslashes, #Hashes & [Brackets] Søren [31m'
     assert meta["authors"] == ["Zoë O'Neil", 'Al "Bo" Cy']
     assert "# Quotes \"Inside\": A Study of \\Backslashes, #Hashes & \\[Brackets\\]" in body
-    assert "ingest | sparse autoencoders -v iclr neurips" in (root / "log.md").read_text()
-    assert "@AGENTS.md" in (root / "CLAUDE.md").read_text()
-    assert len((root / "AGENTS.md").read_text().splitlines()) <= 80
+    assert "ingest | sparse autoencoders -v iclr neurips" in (root / "log.md").read_text(encoding="utf-8")
+    assert "@AGENTS.md" in (root / "CLAUDE.md").read_text(encoding="utf-8")
+    assert len((root / "AGENTS.md").read_text(encoding="utf-8").splitlines()) <= 80
     assert "added 4 paper notes" in str(r) and "created AGENTS.md, CLAUDE.md, log.md" in str(r)
 
 
 def test_note_body_and_similar_papers(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B, D])
-    a = (root / "papers" / f"{key(root, A)}.md").read_text()
+    a = (root / "papers" / f"{key(root, A)}.md").read_text(encoding="utf-8")
     assert "\n# Sparse Autoencoders Find Interpretable Features in Language Models\n\nAnn Lee, Bo Wu\n\n" \
            "ICLR 2024 · oral · cite as `lee2024sparse`\n" in a
     assert "## Abstract\n\nWe train sparse autoencoders" in a and "- [Paper](https://iclr.cc/a)" in a
@@ -140,9 +143,9 @@ def test_note_body_and_similar_papers(store, tmp_path):
     assert outside and similar == inside + outside  # papers in the wiki come first
     assert any(line.endswith("`iclr24-probe`") for line in outside)
     assert "icml24-circ" not in a and "cvpr24-vis" not in a  # not the wiki's venues: ICLR, NeurIPS
-    d = (root / "papers" / "olah2023monosemanticity.md").read_text()
+    d = (root / "papers" / "olah2023monosemanticity.md").read_text(encoding="utf-8")
     assert "NeurIPS 2023 · spotlight" in d and "(no abstract stored yet;" in d
-    index = (root / "index.md").read_text()
+    index = (root / "index.md").read_text(encoding="utf-8")
     assert index.index("### ICLR 2024 (2)") < index.index("### NeurIPS 2023 (1)")
     assert "- [[lee2024sparse]] Sparse Autoencoders Find Interpretable Features in Language Models · oral" in index
     assert "- [[olah2023monosemanticity]] Towards Monosemanticity" in index and "0 wiki pages, 3 papers" in index
@@ -151,7 +154,7 @@ def test_note_body_and_similar_papers(store, tmp_path):
 def test_code_links_and_no_similar(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, ["icml24-circ"], similar_k=0)
-    text = (root / "papers" / "marks2024sparse.md").read_text()
+    text = (root / "papers" / "marks2024sparse.md").read_text(encoding="utf-8")
     assert yaml_subset(text)[0]["code"] == ["https://github.com/saprmarks/feature-circuits"]
     assert "## Similar papers" not in text
 
@@ -159,26 +162,26 @@ def test_code_links_and_no_similar(store, tmp_path):
 def test_rerun_adds_papers_and_never_touches_wiki_or_schema(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B, D], query="first")
-    (root / "wiki" / "overview.md").write_text("# Overview\n\nSee [[wiki/sae]].\n")
-    (root / "wiki" / "sae.md").write_text("---\nsummary: what SAEs find\n---\n# SAEs\n\n[@lee2024sparse]\n")
+    (root / "wiki" / "overview.md").write_text("# Overview\n\nSee [[wiki/sae]].\n", encoding="utf-8")
+    (root / "wiki" / "sae.md").write_text("---\nsummary: what SAEs find\n---\n# SAEs\n\n[@lee2024sparse]\n", encoding="utf-8")
     with open(root / "AGENTS.md", "a") as f:
         f.write("- our own rule\n")
-    (root / "CLAUDE.md").write_text("mine\n")
+    (root / "CLAUDE.md").write_text("mine\n", encoding="utf-8")
     mine = ["wiki/overview.md", "wiki/sae.md", "AGENTS.md", "CLAUDE.md"]
     before = snapshot(root, mine)
     r = wiki.build(store, root, [B, C], query="second")
     assert r.added == ["lee2024sparseprobing"] and r.created == [] and r.papers == 4
     assert snapshot(root, mine) == before
-    index = (root / "index.md").read_text()
+    index = (root / "index.md").read_text(encoding="utf-8")
     assert "- [[lee2024sparseprobing]] Sparse Probing of Language Models" in index
     assert "- [[wiki/overview]] Overview" in index and "- [[wiki/sae]] SAEs: what SAEs find" in index
-    assert "lee2024sparseprobing" in wiki.bib_keys((root / "refs.bib").read_text())
+    assert "lee2024sparseprobing" in wiki.bib_keys((root / "refs.bib").read_text(encoding="utf-8"))
     notes = sorted(p.relative_to(root).as_posix() for p in (root / "papers").glob("*.md"))
     settled = snapshot(root, notes + ["index.md", "refs.bib"])
     r = wiki.build(store, root, [A], query="third")
     assert (r.added, r.refreshed, r.edited) == ([], [], []) and snapshot(root, notes + ["index.md", "refs.bib"]) == settled
     assert snapshot(root, mine) == before
-    log = (root / "log.md").read_text()
+    log = (root / "log.md").read_text(encoding="utf-8")
     assert [m[1] for m in re.finditer(r"^## \[\d{4}-\d\d-\d\d\] ingest \| (.*)$", log, re.M)] == ["first", "second",
                                                                                                  "third"]
     assert "- added 1 paper note, refreshed" in log
@@ -192,7 +195,7 @@ def test_keys_never_change_when_a_clashing_paper_arrives(store, tmp_path):
     assert key(root, A) == "lee2024sparse"  # ...but A keeps its key, so citations of it hold
     assert key(root, C) == "lee2024sparseprobing"  # as export names it among all three
     assert key(root, "cvpr24-vis") == "lee2024sparseautoencodersvision"
-    assert sorted(wiki.bib_keys((root / "refs.bib").read_text())) == sorted(
+    assert sorted(wiki.bib_keys((root / "refs.bib").read_text(encoding="utf-8"))) == sorted(
         ["lee2024sparse", "lee2024sparseprobing", "lee2024sparseautoencodersvision"])
 
 
@@ -200,14 +203,14 @@ def test_an_edited_note_is_kept_and_tags_are_the_agents(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B])
     a, b = root / "papers" / "lee2024sparse.md", root / "papers" / "lee2024scaling.md"
-    a.write_text(a.read_text() + "\nMy own thoughts.\n")
-    b.write_text(b.read_text().replace("tags: []", "tags: [sae, scaling]"))
+    a.write_text(a.read_text(encoding="utf-8") + "\nMy own thoughts.\n", encoding="utf-8")
+    b.write_text(b.read_text(encoding="utf-8").replace("tags: []", "tags: [sae, scaling]"), encoding="utf-8")
     edited = a.read_bytes()
     r = wiki.build(store, root, [C])
     assert r.edited == ["lee2024sparse"] and a.read_bytes() == edited
     assert "lee2024scaling" in r.refreshed  # C is now in the wiki and similar to B
-    assert "tags: [sae, scaling]" in b.read_text() and "[[lee2024sparseprobing]]" in b.read_text()
-    assert "lee2024sparse" in wiki.bib_keys((root / "refs.bib").read_text())
+    assert "tags: [sae, scaling]" in b.read_text(encoding="utf-8") and "[[lee2024sparseprobing]]" in b.read_text(encoding="utf-8")
+    assert "lee2024sparse" in wiki.bib_keys((root / "refs.bib").read_text(encoding="utf-8"))
     assert [p for p in wiki.lint(root, store) if "edited" in p] == [
         "papers/lee2024sparse.md: edited by hand, so confpapers no longer refreshes it; put your text in wiki/"]
 
@@ -218,27 +221,27 @@ def test_notes_edited_in_obsidian_keep_the_users_properties(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B])
     b = root / "papers" / "lee2024scaling.md"
-    head, body = b.read_text()[4:].split("\n---\n", 1)
+    head, body = b.read_text(encoding="utf-8")[4:].split("\n---\n", 1)
     entries = dict(wiki._entries(head + "\n"))
     title = "Scaling Sparse Autoencoders: Dictionary Learning at Scale"
     redone = ["status: read", f"title: '{title}'", "authors: [Ann Lee]", "aliases:", f"- {json.dumps(title)}",
               "- SAE scaling", "tags:", "  - sae", "  - to-read", "rating: 4"]
     redone += [line for k, lines in entries.items() if k not in ("title", "authors", "aliases", "tags")
                for line in lines]
-    b.write_text("---\n" + "\n".join(redone) + "\n---\n" + body)
+    b.write_text("---\n" + "\n".join(redone) + "\n---\n" + body, encoding="utf-8")
     assert not wiki._edited(wiki._notes(root)[0][B])
     r = wiki.build(store, root, [C])  # C is similar to B: B's list of similar papers grows
-    text = b.read_text()
+    text = b.read_text(encoding="utf-8")
     assert "lee2024scaling" in r.refreshed and not r.edited and "[[lee2024sparseprobing]]" in text
     meta = wiki.frontmatter(text)
     assert meta["status"] == "read" and meta["rating"] == 4 and meta["tags"] == ["sae", "to-read"]
     assert meta["aliases"] == [title, "SAE scaling"] and meta["title"] == title and meta["authors"] == ["Ann Lee"]
     assert text.startswith(f"---\nid: {B}\ntitle: \"{title}\"\naliases:\n  - \"{title}\"\n  - SAE scaling\n")
     assert "\nstatus: read\n" in text and "\nrating: 4\n" in text
-    assert wiki.build(store, root, []).refreshed == [] and b.read_text() == text  # settled
-    b.write_text(text.replace("title: ", "title: My "))  # one of confpapers' own keys: that's an edit
+    assert wiki.build(store, root, []).refreshed == [] and b.read_text(encoding="utf-8") == text  # settled
+    b.write_text(text.replace("title: ", "title: My "), encoding="utf-8")  # one of confpapers' own keys: that's an edit
     assert wiki.build(store, root, []).edited == ["lee2024scaling"]
-    b.write_text(text.replace("## Abstract", "## Abstract\n\nMy summary."))  # and so is the text
+    b.write_text(text.replace("## Abstract", "## Abstract\n\nMy summary."), encoding="utf-8")  # and so is the text
     assert wiki.build(store, root, []).edited == ["lee2024scaling"]
 
 
@@ -258,7 +261,7 @@ def test_notes_are_valid_yaml(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B, C, Q, D, "icml24-circ"])
     for path in (root / "papers").glob("*.md"):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         assert yaml.safe_load(text[4:].split("\n---\n")[0]) == wiki.frontmatter(text), path.name
 
 
@@ -274,7 +277,7 @@ def test_which_wiki(store, tmp_path, monkeypatch):
     assert wiki.choose(cwd=tmp_path)[0] == home / "env"
     assert wiki.locate("rel/../there") == Path.cwd() / "there"
     (tmp_path / "plain").mkdir()
-    (tmp_path / "plain" / "index.md").write_text("# My index\n")
+    (tmp_path / "plain" / "index.md").write_text("# My index\n", encoding="utf-8")
     assert not wiki.is_wiki(tmp_path / "plain") and wiki.is_wiki(tmp_path / "w")
 
 
@@ -284,7 +287,7 @@ def test_vault_folder(tmp_path):
     for v in vaults.values():
         if isinstance(v, dict):
             Path(v["path"]).mkdir(parents=True)
-    (tmp_path / "obsidian.json").write_text(json.dumps({"vaults": vaults}))
+    (tmp_path / "obsidian.json").write_text(json.dumps({"vaults": vaults}), encoding="utf-8")
     assert wiki.vaults() == [tmp_path / "My Vault", tmp_path / "a" / "my vault", tmp_path / "Other"]  # by name
     assert wiki.vault_folder("other") == tmp_path / "Other" / "confpapers"
     assert wiki.vault_folder("OTHER/research/wiki/") == tmp_path / "Other" / "research" / "wiki"
@@ -295,7 +298,7 @@ def test_vault_folder(tmp_path):
         wiki.vault_folder("")
     with pytest.raises(ValueError, match="hidden folder"):
         wiki.vault_folder("Other/.obsidian/x")
-    (tmp_path / "obsidian.json").write_text("not json")
+    (tmp_path / "obsidian.json").write_text("not json", encoding="utf-8")
     assert wiki.vaults() == []
 
 
@@ -305,9 +308,10 @@ def test_open_in_obsidian(store, tmp_path, monkeypatch):
     vault = tmp_path / "My Vault"
     wiki.build(store, vault / "confpapers", [A])
     assert "couldn't find" not in wiki.open_in_obsidian(vault / "confpapers")  # no vault list: tried anyway
-    (tmp_path / "obsidian.json").write_text(json.dumps({"vaults": {"x": {"path": str(vault)}}}))
+    (tmp_path / "obsidian.json").write_text(json.dumps({"vaults": {"x": {"path": str(vault)}}}), encoding="utf-8")
     assert wiki.open_in_obsidian(vault / "confpapers") == "opened in Obsidian"
-    assert opened[-1] == "obsidian://open?path=" + str(vault / "confpapers" / "index.md").replace(" ", "%20")
+    assert opened[-1] == "obsidian://open?path=" + quote(str(vault / "confpapers" / "index.md"), safe="/")  # C%3A%5C...
+    assert "%20" in opened[-1] and " " not in opened[-1]
     assert "Open folder as vault" in wiki.open_in_obsidian(tmp_path / "elsewhere") and len(opened) == 2
     monkeypatch.setattr(wiki, "_launch", lambda url: False)
     assert "couldn't open" in wiki.open_in_obsidian(vault)
@@ -320,13 +324,13 @@ def test_refs_bib_keeps_other_entries_and_their_keys(store, tmp_path):
     probe = export.as_bibtex(store.by_ids([C])).replace("{lee2024sparseprobing,", "{leeprobing,").replace(
         "{lee2024sparse,", "{leeprobing,")
     other = "@misc{smith2020foo,\n  title = {Foo},\n  year = {2020}\n}\n"
-    bib.write_text(bib.read_text() + "\n" + other + "\n" + probe)  # as `confpapers get --append` would add them
+    bib.write_text(bib.read_text(encoding="utf-8") + "\n" + other + "\n" + probe, encoding="utf-8")  # as `confpapers get --append` would add them
     wiki.build(store, root, [C])
-    text = bib.read_text()
+    text = bib.read_text(encoding="utf-8")
     assert key(root, C) == "leeprobing" and text.count("Sparse Probing of Language Models") == 1
     assert other in text and sorted(wiki.bib_keys(text)) == ["lee2024sparse", "leeprobing", "smith2020foo"]
     wiki.build(store, root, [])
-    assert bib.read_text() == text
+    assert bib.read_text(encoding="utf-8") == text
 
 
 def test_unknown_ids_and_stale_notes(store, tmp_path):
@@ -340,25 +344,25 @@ def test_unknown_ids_and_stale_notes(store, tmp_path):
     r = wiki.build(store, root, [])
     assert r.stale == ["lee2024scaling"] and r.papers == 2
     assert (root / "papers" / "lee2024scaling.md").read_bytes() == note
-    assert "lee2024scaling" in wiki.bib_keys((root / "refs.bib").read_text())
-    assert "[[lee2024scaling]]" in (root / "index.md").read_text()
-    assert "ingest | refresh" in (root / "log.md").read_text()
+    assert "lee2024scaling" in wiki.bib_keys((root / "refs.bib").read_text(encoding="utf-8"))
+    assert "[[lee2024scaling]]" in (root / "index.md").read_text(encoding="utf-8")
+    assert "ingest | refresh" in (root / "log.md").read_text(encoding="utf-8")
 
 
 def test_a_folder_with_its_own_index_is_refused(store, tmp_path):
-    (tmp_path / "index.md").write_text("# My vault\n")
+    (tmp_path / "index.md").write_text("# My vault\n", encoding="utf-8")
     with pytest.raises(ValueError, match="wasn't written by confpapers"):
         wiki.build(store, tmp_path, [A])
-    assert (tmp_path / "index.md").read_text() == "# My vault\n" and not (tmp_path / "papers").exists()
+    assert (tmp_path / "index.md").read_text(encoding="utf-8") == "# My vault\n" and not (tmp_path / "papers").exists()
 
 
 def test_symlinked_refs_bib_stays_a_link(store, tmp_path):
     root, elsewhere = tmp_path / "w", tmp_path / "synced.bib"
     root.mkdir()
-    elsewhere.write_text("@misc{mine,\n  title = {Mine}\n}\n")
+    elsewhere.write_text("@misc{mine,\n  title = {Mine}\n}\n", encoding="utf-8")
     (root / "refs.bib").symlink_to(elsewhere)
     wiki.build(store, root, [A])
-    assert (root / "refs.bib").is_symlink() and wiki.bib_keys(elsewhere.read_text()) == ["lee2024sparse", "mine"]
+    assert (root / "refs.bib").is_symlink() and wiki.bib_keys(elsewhere.read_text(encoding="utf-8")) == ["lee2024sparse", "mine"]
 
 
 def test_threaded_ranking_matches_one_at_a_time(store, monkeypatch):
@@ -379,10 +383,10 @@ def test_lint_passes_a_clean_wiki(store, tmp_path):
     wiki.build(store, root, [A, B, D])
     (root / "wiki" / "overview.md").write_text("# Overview\n\n[[wiki/sae]] [[sae|SAEs]] [[lee2024sparse#Abstract]]\n"
                                                "[[Sparse Autoencoders Find Interpretable Features in Language Models]] "
-                                               "[[confpapers/wiki/more]] [[../papers/lee2024scaling|scaling]]\n")
-    (root / "wiki" / "more.md").write_text("---\naliases: [More SAEs]\n---\n# More\n\n[[More SAEs]]\n")
+                                               "[[confpapers/wiki/more]] [[../papers/lee2024scaling|scaling]]\n", encoding="utf-8")
+    (root / "wiki" / "more.md").write_text("---\naliases: [More SAEs]\n---\n# More\n\n[[More SAEs]]\n", encoding="utf-8")
     (root / "wiki" / "sae.md").write_text("# SAEs\n\nThey work [@lee2024sparse; @lee2024scaling, p. 3] "
-                                          "\\citep[see][]{olah2023monosemanticity}.\n")
+                                          "\\citep[see][]{olah2023monosemanticity}.\n", encoding="utf-8")
     assert wiki.lint(root, store) == []
 
 
@@ -390,19 +394,19 @@ def test_lint_finds_each_problem(store, tmp_path):
     root = tmp_path / "w"
     wiki.build(store, root, [A, B, D])
     (root / "wiki" / "overview.md").write_text(
-        "# Overview\n\n[[wiki/topic]] and [[nosuchpage]]. See `[[in code]]`.\n```\n[[fenced]] \\cite{fenced}\n```\n")
+        "# Overview\n\n[[wiki/topic]] and [[nosuchpage]]. See `[[in code]]`.\n```\n[[fenced]] \\cite{fenced}\n```\n", encoding="utf-8")
     (root / "wiki" / "topic.md").write_text(
         "# Topic\n\nSAEs [@lee2024sparse; @ghost2020] and \\citep{lee2024scaling,nokey}. Mail a@b.com [x@y.org].\n"
-        "\\[@escaped\\] [[lee2024sparse]] [[wiki/orphan]]\n")
-    (root / "wiki" / "orphan.md").write_text("# Orphan\n\n[[wiki/orphan]]\n")  # a link to itself doesn't count
-    (root / "papers" / "notes.md").write_text("just text\n")
+        "\\[@escaped\\] [[lee2024sparse]] [[wiki/orphan]]\n", encoding="utf-8")
+    (root / "wiki" / "orphan.md").write_text("# Orphan\n\n[[wiki/orphan]]\n", encoding="utf-8")  # a link to itself doesn't count
+    (root / "papers" / "notes.md").write_text("just text\n", encoding="utf-8")
     d = root / "papers" / "olah2023monosemanticity.md"
-    d.write_text(d.read_text().replace("Chris Olah\n", "Chris Olah and friends\n"))
+    d.write_text(d.read_text(encoding="utf-8").replace("Chris Olah\n", "Chris Olah and friends\n"), encoding="utf-8")
     with open(root / "refs.bib", "a") as f:
         f.write("\n@misc{LEE2024SPARSE,\n  title = {Again}\n}\n")
     with store.db:
         store.db.execute("DELETE FROM papers WHERE id = ?", (B,))
-    (root / "wiki" / "topic.md").write_text((root / "wiki" / "topic.md").read_text().replace(" [[wiki/orphan]]", ""))
+    (root / "wiki" / "topic.md").write_text((root / "wiki" / "topic.md").read_text(encoding="utf-8").replace(" [[wiki/orphan]]", ""), encoding="utf-8")
     assert sorted(wiki.lint(root, store)) == sorted([
         "refs.bib: key lee2024sparse is used 2 times",
         "wiki/overview.md:3: broken link [[nosuchpage]]",
@@ -468,7 +472,7 @@ def test_skill_frontmatter():
 def test_install_skill(tmp_path):
     path = wiki.install_skill(tmp_path)
     assert path == tmp_path / ".claude" / "skills" / "confpapers" / "SKILL.md"
-    assert path.read_text() == wiki.skill_text()
+    assert path.read_text(encoding="utf-8") == wiki.skill_text()
 
 
 def test_skill_ships_in_the_wheel(tmp_path):

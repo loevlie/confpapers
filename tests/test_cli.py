@@ -709,7 +709,7 @@ def test_third_party_text_cannot_drive_the_terminal(store, capsys, monkeypatch, 
 
 def test_unwritable_paths_are_one_line_errors(store, capsys, tmp_path):
     missing = tmp_path / "missing"
-    (tmp_path / "file").write_text("")
+    (tmp_path / "file").write_text("", encoding="utf-8")
     (tmp_path / "folder.bib").mkdir()
     for args in (["search", "diffusion", "-o", str(missing / "x.bib")],
                  ["search", "diffusion", "-o", str(tmp_path / "folder.bib")],
@@ -925,7 +925,7 @@ he2023benchmark
 
 def test_cite_prints_bibtex_and_reports_the_rest(store, capsys, tmp_path):
     path = tmp_path / "list.txt"
-    path.write_text(CITE_LIST)
+    path.write_text(CITE_LIST, encoding="utf-8")
     with pytest.raises(SystemExit) as e:
         cli.main(["cite", str(path)])
     out, err = capsys.readouterr()
@@ -939,14 +939,14 @@ def test_cite_prints_bibtex_and_reports_the_rest(store, capsys, tmp_path):
     assert "not found (only a close match, left out by --strict): Video Diffusion Without Label" in err
     assert "  maybe [ICLR 2024] Video Diffusion Without Labels" in err
     assert "3 exact, 2 not found (1 close match left out by --strict)" in err
-    assert (tmp_path / "out.bib").read_text().count("@") == 3 and "wrote 3 entries" in err
+    assert (tmp_path / "out.bib").read_text(encoding="utf-8").count("@") == 3 and "wrote 3 entries" in err
 
 
 def test_cite_all_found_exits_0_and_keeps_bib_keys(store, capsys, tmp_path, monkeypatch):
     import io
     bib = tmp_path / "mine.bib"
     bib.write_text("@article{myDiff, title={Diffusion models beat {GANs} on image synthesis}, year={2024}}\n"
-                   "@misc{cot22, title = {Chain-of-thought prompting elicits reasoning}}\n")
+                   "@misc{cot22, title = {Chain-of-thought prompting elicits reasoning}}\n", encoding="utf-8")
     out, err = run(capsys, "cite", str(bib))
     assert out.startswith("@inproceedings{myDiff,") and "@inproceedings{cot22," in out
     assert "2 exact, 0 close, 0 not found" in err
@@ -988,7 +988,7 @@ def test_ambiguous_cite_key_is_not_guessed(store, capsys, monkeypatch):
 def test_append_and_not_in(store, capsys, tmp_path):
     bib = tmp_path / "refs.bib"
     bib.write_text("@inproceedings{he2024diffusion,\n  title = {Unrelated},\n}\n"
-                   "@misc{mine, title={Video diffusion without labels}}\n")
+                   "@misc{mine, title={Video diffusion without labels}}\n", encoding="utf-8")
     old = bib.read_bytes()
     out, err = run(capsys, "search", "diffusion", "-v", "iclr", "-y", "2024", "--append", str(bib), "--compact")
     assert out.count("[ICLR 2024") == 2 and f"added 1 to {bib} (1 already there)" in err
@@ -998,7 +998,7 @@ def test_append_and_not_in(store, capsys, tmp_path):
     assert "Diffusion Models Beat GANs" not in out and "Video Diffusion" not in out and out.count("\n") == 2
     assert f"left out 2 already in {bib}" in err and "2 papers" in err
     _, err = run(capsys, "search", "diffusion", "--append", str(bib), "-f", "json")
-    assert bib.read_text().count("@") == 5 and f"added 2 to {bib} (2 already there)" in err
+    assert bib.read_text(encoding="utf-8").count("@") == 5 and f"added 2 to {bib} (2 already there)" in err
     out, err = run(capsys, "similar", "Video Diffusion Without Labels", "--not-in", str(bib), "--compact")
     assert "left out" in err and "Diffusion" not in out
     assert "No such file" in fails(capsys, "search", "x", "--not-in", str(tmp_path / "missing.bib"))
@@ -1027,7 +1027,7 @@ def test_json_records_gain_agent_fields(store, capsys, tmp_path):
     assert line["has_abstract"] is False and line["code"] == [] and line["cite_key"] == "he2023benchmark"
     ps = cp.papers(query="GANs", store=store)
     assert json.loads(ps.to_json())[0]["cite_key"] == "he2024diffusion"
-    assert json.loads(ps.save(tmp_path / "x.jsonl").read_text())["code"] == ["https://github.com/a/b"]
+    assert json.loads(ps.save(tmp_path / "x.jsonl").read_text(encoding="utf-8"))["code"] == ["https://github.com/a/b"]
 
 
 def test_json_records_are_exports_records(store, capsys):
@@ -1051,6 +1051,8 @@ def wiki_home(tmp_path, monkeypatch):
     for name in ("home", "work", "cphome"):
         (tmp_path / name).mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Windows looks here for ~
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home" / "AppData"))
     monkeypatch.setenv("CONFPAPERS_HOME", str(tmp_path / "cphome"))
     monkeypatch.setenv("CONFPAPERS_OBSIDIAN_CONFIG", str(tmp_path / "obsidian.json"))
     monkeypatch.delenv("CONFPAPERS_WIKI", raising=False)
@@ -1066,7 +1068,7 @@ def test_wiki_command_adds_papers_and_lints(store, capsys, monkeypatch, wiki_hom
     assert err.startswith("wiki: ~/confpapers-wiki (the default; --dir or --vault names another)\n")
     assert "added 1 paper note" in err
     assert list(wiki._notes(root)[0]) == ["iclr24-diff"]
-    assert (root / "AGENTS.md").exists() and (root / "refs.bib").exists() and "@AGENTS.md" in (root / "CLAUDE.md").read_text()
+    assert (root / "AGENTS.md").exists() and (root / "refs.bib").exists() and "@AGENTS.md" in (root / "CLAUDE.md").read_text(encoding="utf-8")
     monkeypatch.chdir(root / "wiki")  # an agent working in the wiki: it's found from any folder in it
     # --id - takes what -f json or -f jsonl print, or plain ids
     for stdin in (run(capsys, "search", "attention", "-f", "json").out,
@@ -1074,11 +1076,11 @@ def test_wiki_command_adds_papers_and_lints(store, capsys, monkeypatch, wiki_hom
         monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
         assert run(capsys, "wiki", "--id", "-").err.startswith("wiki: ~/confpapers-wiki (the wiki this folder is in)")
     assert sorted(wiki._notes(root)[0]) == ["cvpr24-seg", "iclr24-diff", "iclr24-sink", "nips23-cot"]
-    log = (root / "log.md").read_text()
+    log = (root / "log.md").read_text(encoding="utf-8")
     assert log.count("## [") == 4 and "diffusion GANs -v iclr -y 2024" in log
     out, err = run(capsys, "wiki", "--lint")
     assert out == "" and "no problems" in err
-    (root / "wiki" / "x.md").write_text("See [[nowhere]].\n")
+    (root / "wiki" / "x.md").write_text("See [[nowhere]].\n", encoding="utf-8")
     with pytest.raises(SystemExit) as e:
         cli.main(["wiki", "--lint"])
     out, err = capsys.readouterr()
@@ -1100,20 +1102,20 @@ def test_which_wiki_dir_here_env_saved_default(store, capsys, monkeypatch, wiki_
     err = run(capsys, "wiki", "--dir", str(first), "--set-default").err
     assert err.startswith(f"wiki: {first}\n") and f"saved {first} as the default wiki" in err
     config = wiki_home / "cphome" / "config.json"
-    assert json_.loads(config.read_text()) == {"wiki": str(first)} and (first / "index.md").is_file()
+    assert json_.loads(config.read_text(encoding="utf-8")) == {"wiki": str(first)} and (first / "index.md").is_file()
     assert run(capsys, "wiki").err.startswith(f"wiki: {first} (the default saved in {config})")
     monkeypatch.setenv("CONFPAPERS_WIKI", str(second))  # beats the saved default
     assert run(capsys, "wiki").err.startswith(f"wiki: {second} (from CONFPAPERS_WIKI)")
     monkeypatch.chdir(first / "papers")  # the wiki the current folder is in beats both
     assert run(capsys, "wiki", "--lint").err.startswith(f"wiki: {first} (the wiki this folder is in)")
     assert run(capsys, "wiki", "--dir", "../../second").err.startswith(f"wiki: {second}\n")  # --dir beats all
-    config.write_text("{oops")
+    config.write_text("{oops", encoding="utf-8")
     monkeypatch.delenv("CONFPAPERS_WIKI")
     monkeypatch.chdir(wiki_home / "work")
     assert "config.json isn't a JSON object; fix or delete it" in fails(capsys, "wiki")
-    assert config.read_text() == "{oops"  # never overwritten
+    assert config.read_text(encoding="utf-8") == "{oops"  # never overwritten
     assert "isn't a JSON object" in fails(capsys, "wiki", "--dir", str(first), "--set-default")
-    assert config.read_text() == "{oops"
+    assert config.read_text(encoding="utf-8") == "{oops"
 
 
 def test_wiki_in_an_obsidian_vault(store, capsys, monkeypatch, wiki_home):
@@ -1122,17 +1124,17 @@ def test_wiki_in_an_obsidian_vault(store, capsys, monkeypatch, wiki_home):
     research, notes = wiki_home / "vaults" / "Research", wiki_home / "vaults" / "Notes"
     for v in (research, notes):
         (v / ".obsidian").mkdir(parents=True)
-        (v / ".obsidian" / "app.json").write_text("{}")
-    (notes / "index.md").write_text("# My notes\n")
+        (v / ".obsidian" / "app.json").write_text("{}", encoding="utf-8")
+    (notes / "index.md").write_text("# My notes\n", encoding="utf-8")
     listed = {"vaults": {"a1": {"path": str(research), "ts": 1, "open": True}, "b2": {"path": str(notes), "ts": 2},
                          "c3": {"path": str(wiki_home / "vaults" / "Gone"), "ts": 3}}}
-    (wiki_home / "obsidian.json").write_text(json_.dumps(listed))
+    (wiki_home / "obsidian.json").write_text(json_.dumps(listed), encoding="utf-8")
     before = {p: p.read_bytes() for p in wiki_home.glob("vaults/*/.obsidian/*")}
     err = run(capsys, "wiki", "GANs", "--vault", "research").err  # names match in any case
     root = research / "confpapers"
     assert err.startswith("wiki: " + str(root) + "\n") and list(wiki._notes(root)[0]) == ["iclr24-diff"]
     run(capsys, "wiki", "--vault", "Notes/Reading/sae")
-    assert wiki.is_wiki(notes / "Reading" / "sae") and (notes / "index.md").read_text() == "# My notes\n"
+    assert wiki.is_wiki(notes / "Reading" / "sae") and (notes / "index.md").read_text(encoding="utf-8") == "# My notes\n"
     assert {p: p.read_bytes() for p in wiki_home.glob("vaults/*/.obsidian/*")} == before
     assert sorted(p.name for p in research.iterdir()) == [".obsidian", "confpapers"]
     for args, said in ((["--vault"], "you have 2 Obsidian vaults; name one. Your vaults:"),
@@ -1150,7 +1152,7 @@ def test_wiki_in_an_obsidian_vault(store, capsys, monkeypatch, wiki_home):
     err = run(capsys, "wiki", "--dir", str(wiki_home / "loose"), "--open").err
     assert "isn't in an Obsidian vault yet" in err and "Open folder as vault" in err and len(opened) == 1
     listed["vaults"] = {"a1": listed["vaults"]["a1"]}
-    (wiki_home / "obsidian.json").write_text(json_.dumps(listed))
+    (wiki_home / "obsidian.json").write_text(json_.dumps(listed), encoding="utf-8")
     assert run(capsys, "wiki", "--vault").err.startswith(f"wiki: {root}\n")  # the only vault
     (wiki_home / "obsidian.json").unlink()
     with pytest.raises(SystemExit) as e:
@@ -1173,12 +1175,14 @@ def test_skill_command_prints_or_installs(capsys, monkeypatch, tmp_path):
     assert run(capsys, "skill").out == wiki.skill_text()
     monkeypatch.chdir(tmp_path)
     assert "wrote" in run(capsys, "skill", "--install").err
-    assert (tmp_path / ".claude/skills/confpapers/SKILL.md").read_text() == wiki.skill_text()
+    assert (tmp_path / ".claude/skills/confpapers/SKILL.md").read_text(encoding="utf-8") == wiki.skill_text()
     run(capsys, "skill", "--install", "proj")
     assert (tmp_path / "proj/.claude/skills/confpapers/SKILL.md").exists()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # --user writes under ~, here a temporary folder
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Windows looks here for ~
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home" / "AppData"))
     run(capsys, "skill", "--user")
-    assert (tmp_path / "home/.claude/skills/confpapers/SKILL.md").read_text() == wiki.skill_text()
+    assert (tmp_path / "home/.claude/skills/confpapers/SKILL.md").read_text(encoding="utf-8") == wiki.skill_text()
 
 
 # ---------------------------------------------------------------- offline
@@ -1213,7 +1217,7 @@ def test_api_cite_and_get(store, tmp_path):
     assert [(m.level, m.paper and m.paper.id) for m in ms] == [
         ("exact", "iclr24-diff"), ("close", "iclr24-vid"), ("none", None), ("exact", "nips23-db")]
     path = tmp_path / "list.txt"
-    path.write_text(CITE_LIST)
+    path.write_text(CITE_LIST, encoding="utf-8")
     assert [m.level for m in cp.cite(path, store=store)] == ["exact", "close", "none", "exact", "exact"]
     assert [m.level for m in cp.cite(str(path), venues="CVPR", store=store)][:2] == ["none", "none"]
     assert [m.level for m in cp.cite("1. Attention Sinks in Language Models", store=store)] == ["exact"]

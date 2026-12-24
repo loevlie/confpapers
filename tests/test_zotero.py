@@ -443,7 +443,7 @@ def test_the_app_is_reached_past_a_proxy_but_zotero_org_through_it(fake, monkeyp
     """A proxy in the environment (as behind a corporate proxy) is for the internet, not for the Zotero app on
     this computer: the app and its local API are asked directly, zotero.org through the proxy."""
     for var in ("NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(var)
+        monkeypatch.delenv(var, raising=False)  # on Windows the two names are one variable
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.setenv(var, "http://127.0.0.1:9")  # nothing listens there
     app(fake)
@@ -522,7 +522,7 @@ def test_cli_not_in_zotero_and_get_cite(fake, cli_store, capsys, tmp_path):
     (save,) = fake.sent("POST", "/connector/saveItems")
     assert [i["title"] for i in save["json"]["items"]] == titles
     lst = tmp_path / "list.txt"
-    lst.write_text("Paper number 7\nPaper numbr 8\n")
+    lst.write_text("Paper number 7\nPaper numbr 8\n", encoding="utf-8")
     code, out, err = _cli(capsys, "cite", str(lst), "--zotero", "Reading/2024")
     assert code == 0 and out == "" and "1 exact, 1 close, 0 not found" in err and "saved 2 to" in err
     code, _, err = _cli(capsys, "cite", str(lst), "--zotero", "2024")
