@@ -1,0 +1,44 @@
+[project]
+name = "confpapers"
+version = "0.1.0"
+description = "Find, read and cite ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP papers by venue and year, offline"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The confpapers authors" }]
+requires-python = ">=3.10"
+dependencies = ["requests>=2.31", "lxml>=5"]
+keywords = ["machine learning", "papers", "conferences", "neurips", "icml", "iclr", "cvpr", "citations", "bibtex", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/loevlie/confpapers"
+Issues = "https://github.com/loevlie/confpapers/issues"
+
+[project.optional-dependencies]
+pandas = ["pandas"]
+
+[project.scripts]
+confpapers = "confpapers.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/core", "/.github"]

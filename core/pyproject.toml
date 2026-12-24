@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "confpapers-core"
+version = "0.1.0"
+description = "Optional native speed-ups for confpapers (multi-core citation matching)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The confpapers authors" }]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://github.com/loevlie/confpapers"
+Source = "https://github.com/loevlie/confpapers/tree/main/core"
+Issues = "https://github.com/loevlie/confpapers/issues"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "confpapers_core"

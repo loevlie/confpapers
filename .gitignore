@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+# local data and outputs
+*.db
+*.db-wal
+*.db-shm
+trend-*.svg
+trend-*.png
+trend-*.html
+.DS_Store
+core/target/
