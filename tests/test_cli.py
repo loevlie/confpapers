@@ -759,8 +759,10 @@ def test_serve(store, capsys, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # not inside a wiki, so the default is CONFPAPERS_WIKI
     run(capsys, "serve", "-p", "9001", "--no-browser", "--wiki", str(tmp_path / "other"),
         "--wiki", str(tmp_path / "default-wiki"))  # the default named again is offered once
-    assert calls == [(("127.0.0.1", 9001, store), {"open_browser": False, "wikis": [
+    assert calls == [(("127.0.0.1", 9001, store), {"open_browser": False, "try_next": 0, "wikis": [
         (tmp_path / "default-wiki").resolve(), (tmp_path / "other").resolve()]})]
+    run(capsys, "serve", "--no-browser")  # no port asked for: 8765, or the next free one
+    assert calls[-1][0][1] == 8765 and calls[-1][1]["try_next"] == 20
 
     def busy(*a, **k):
         raise OSError(48, "port 9001 is already in use (is confpapers serve already running?); choose another port")

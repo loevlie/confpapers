@@ -861,7 +861,8 @@ def cmd_serve(store, a) -> None:
     try:
         # the default wiki (or the one this folder is in) first, then any --wiki, each once
         wikis = list(dict.fromkeys(Path(w).expanduser().resolve() for w in [locate(), *a.wiki]))
-        serve(a.host, a.port, store, open_browser=not a.no_browser, wikis=wikis)
+        serve(a.host, a.port or 8765, store, open_browser=not a.no_browser, wikis=wikis,
+              try_next=0 if a.port else 20)  # a port asked for is the only one tried
     except OSError as e:  # e.g. "port 8765 is already in use ..."
         raise SystemExit(f"error: {e.strerror or e}")
 
@@ -1107,7 +1108,7 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="search and browse stored papers in a local web page",
                        description="Search and browse stored papers in a local web page, export the results, and add "
                                    "papers to Zotero or a wiki. Runs until Ctrl-C.")
-    s.add_argument("-p", "--port", type=int, default=8765, help="port (default: 8765)")
+    s.add_argument("-p", "--port", type=int, help="port (default: 8765, or the next free one)")
     s.add_argument("--host", default="127.0.0.1", help="address to listen on (default: this computer only)")
     s.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
     s.add_argument("--wiki", action="append", default=[], metavar="DIR",
