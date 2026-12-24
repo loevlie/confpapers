@@ -18,6 +18,9 @@ KINDS = ["oral", "spotlight", "poster"]                                         
 PAGE = 25            # papers printed when no -n is given
 ARXIV_DELAY = 15     # seconds between arxiv.org downloads (its robots.txt Crawl-delay)
 MAX_COUNTS = 500     # --citations looks up each paper; more than this needs -n
+EXPLAIN_WORDS = 6    # --explain lists this many of the words a term matched
+MAX_ZOTERO = 500     # --zotero saves at most this many papers without --yes or -n
+WIKI_MAX = 1000      # `wiki` adds at most this many matches unless -n says how many
 # Paper titles, OpenAlex records and server messages come from third parties. Single pieces of them go through
 # display.clean() before they are printed; as a backstop, logs and whole documents (exports, tables) lose control
 # characters other than tab and newline, and bidi overrides, so they can't move the cursor or disguise text.
@@ -34,12 +37,43 @@ def log(msg: str) -> None:
 
 
 def _write(text: str, path: str | None) -> None:
-    """A document to the file `path`, or to stdout."""
+    """A document to the file `path`, or to stdout (no path, or -)."""
     text = _CONTROL.sub(" ", text)
-    if path:
+    if path and path != "-":
         Path(path).expanduser().write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text)
+
+
+def _wrote(a, what: str) -> None:
+    if a.output and a.output != "-":
+        log(f"wrote {what} to {a.output}")
+
+
+def _offline(e: Exception) -> str:
+    """A request that failed, in one line (urllib3's own messages run to several hundred characters)."""
+    import requests
+
+    from . import sources
+    if isinstance(e, getattr(sources, "Unreachable", ())) or \
+            not isinstance(e, (requests.ConnectionError, requests.Timeout)):
+        return str(e)
+    from urllib.parse import urlsplit
+    url = getattr(getattr(e, "request", None), "url", None) or ""
+    host = urlsplit(url).hostname or (m[1] if (m := re.search(r"host='([^']+)'", str(e))) else "the server")
+    if isinstance(e, requests.Timeout):
+        return f"{host} didn't answer in time"
+    return f"can't reach {host} (no network connection?)"
+
+
+def _is_offline() -> bool:
+    """--offline or CONFPAPERS_OFFLINE: nothing goes online (sources.http_get refuses every request)."""
+    return os.environ.get("CONFPAPERS_OFFLINE", "").strip().lower() not in ("", "0", "false", "no")
+
+
+def _needs_network(what: str) -> None:
+    if _is_offline():
+        raise SystemExit(f"error: offline mode: {what} needs the network")
 
 
 def _progress(i: int, n: int) -> None:
@@ -76,14 +110,17 @@ def _ensure(store, venues, years, all_venues: bool, refresh: bool = False) -> No
             return
     skipped = []
     try:
-        store.ensure(venues, years, (lambda m: skipped.append(m) if m.startswith("skipped:") else log(m))
-                     if all_venues else log, refresh=refresh)
+        store.ensure(venues, years, lambda m: skipped.append(m) if m.startswith("skipped:") else log(m),
+                     refresh=refresh)
     finally:
-        if len(skipped) == 1:
-            log(skipped[0])
-        elif skipped:
+        if all_venues and len(skipped) > 1:
             log(f"skipped {len(skipped)} venue-years that don't exist or have no open listing "
                 "(ICCV is held in odd years, ECCV in even ones)")
+        else:  # a few, not one per year before a venue's coverage starts
+            for m in skipped[:3]:
+                log(m)
+            if len(skipped) > 3:
+                log(f"skipped {len(skipped) - 3} more venue-years like these")
 
 
 def _all(values) -> bool:
@@ -106,7 +143,8 @@ def _scope_options(p, venue_help: str = f"{', '.join(VENUES)}, or all", year_hel
 def _filter_options(p, author: bool = True, sort: bool = True) -> None:
     """Filters on stored papers: -a -t --title --exclude -P --sort (after a query and -v/-y)."""
     if author:
-        p.add_argument("-a", "--author", default="", help='one person, in any order; initials work ("K. He")')
+        p.add_argument("-a", "--author", action="append", metavar="NAME",
+                       help='a person, in any order; initials work ("K. He"). Repeat it for papers by all of them')
     p.add_argument("-t", "--track", nargs="+", help='e.g. main, demo, industry, "datasets and benchmarks"')
     p.add_argument("--title", action="store_true", help="match the query against titles only")
     p.add_argument("--exclude", action="append", metavar="WORD",
@@ -119,13 +157,15 @@ def _filter_options(p, author: bool = True, sort: bool = True) -> None:
                        help="order of results (default: relevance; newest first without a query)")
 
 
-def _output_options(p, limit: str = f"how many papers to show (default: {PAGE}; all with -o or -f)") -> None:
+def _output_options(p, limit: str = f"how many papers to show (default: {PAGE}; all with -o or -f)",
+                    default: str = "text") -> None:
     """-n -f -o and how printed papers look."""
     p.add_argument("-n", "--limit", type=count, metavar="N", help=limit)
     p.add_argument("-f", "--format", choices=FORMATS, metavar="FMT",
-                   help=f"{', '.join(FORMATS)} (default: from -o's extension, else text)")
-    p.add_argument("-o", "--output", metavar="FILE", help="write to a file; format follows the extension "
-                                                          "(.html .md .bib .ris .csv .json .jsonl .txt)")
+                   help=f"{', '.join(FORMATS)} (default: from -o's extension, else {default})")
+    p.add_argument("-o", "--output", metavar="FILE", help="write all matches to a file; format follows the extension "
+                                                          "(.html .md .bib .ris .csv .json .jsonl .txt); "
+                                                          "-o - writes -f's format to stdout")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--compact", dest="style", action="store_const", const="compact", default="cards",
                    help="one line per paper")
@@ -148,13 +188,29 @@ def _openalex_options(p, what: str) -> None:
                    help="most OpenAlex requests one citation list may take (1 credit each; default 100)")
 
 
+def _refs_options(p) -> None:
+    """--append --not-in --zotero --not-in-zotero --yes: what to do with the papers besides printing them."""
+    p.add_argument("--append", metavar="BIB", help="add the papers to a .bib file: only those it doesn't have yet, "
+                                                   "under keys it doesn't use; the rest of the file is kept as is")
+    p.add_argument("--not-in", action="append", metavar="BIB",
+                   help="leave out papers a .bib file already has (same DOI, title or link); repeatable")
+    p.add_argument("--zotero", nargs="?", const="", metavar="COLLECTION",
+                   help="save the papers to Zotero: to the running app, into COLLECTION (a name or Parent/Child) or "
+                        "else the one selected there; or to zotero.org if ZOTERO_API_KEY is set")
+    p.add_argument("--not-in-zotero", action="store_true",
+                   help="leave out papers your Zotero library already has (Zotero 7's local API, or ZOTERO_API_KEY)")
+    p.add_argument("--yes", action="store_true", help=f"let --zotero save more than {MAX_ZOTERO} papers")
+
+
 # ---------------------------------------------------------------- finding and printing
 
 def _scope(store, a) -> tuple[list[str], list[int]]:
     """Venues and years asked for. If both are named, downloads whichever are missing; a download that fails is
     reported and the rest is still searched."""
     venues, years = _venues(a.venue), _years(a)
-    if venues and years:
+    if venues and years and _is_offline():
+        _not_downloaded(store, venues, years)
+    elif venues and years:
         import requests
         try:
             _ensure(store, venues, years, _all(a.venue))
@@ -168,12 +224,33 @@ def _scope(store, a) -> tuple[list[str], list[int]]:
     return venues, years
 
 
-def _find(store, a, limit: int | None):
-    """(papers to use, how many match in all): the best `limit` matches, or all of them with limit=None."""
+def _not_downloaded(store, venues, years) -> None:
+    """Offline, instead of downloading: one line naming the venue-years in scope that aren't stored."""
+    from .sources import NotAvailable, check_year
+    have, missing = store.synced(), []
+    for v in venues:
+        for y in years:
+            try:
+                check_year(v, y)
+            except NotAvailable:  # ICCV in even years and the like: nothing to download anyway
+                continue
+            if (v, y) not in have:
+                missing.append(f"{v} {y}")
+    if missing:
+        more = f" and {len(missing) - 4} more" if len(missing) > 4 else ""
+        log(f"offline: skipped {', '.join(missing[:4])}{more}, not downloaded")
+
+
+def _find(store, a, limit: int | None, offset: int = 0):
+    """(papers to use, how many match in all): the best `limit` matches after the first `offset`, or all of them
+    with limit=None."""
     venues, years = _scope(store, a)
-    args = (" ".join(a.query), venues, years, a.author, a.track, a.title)
-    found = store.search(*args, limit, sort=a.sort, presentation=a.presentation)
-    total = len(found) if limit is None or len(found) < limit else store.count(*args, presentation=a.presentation)
+    args = (" ".join(a.query), venues, years, a.author, a.track, a.title)  # a.author: "", a name or a list
+    found = store.search(*args, limit, sort=a.sort, offset=offset, presentation=a.presentation)
+    if (limit is None or len(found) < limit) and (found or not offset):  # the last page: no need to count
+        total = offset + len(found)
+    else:
+        total = store.count(*args, presentation=a.presentation)
     if not total and a.presentation and not store.count("", venues, years, presentation=KINDS):
         log("note: no oral/spotlight information is stored for these venues and years. It comes from the "
             "conference schedules, where they mark it (mostly NeurIPS 2013+, ICML 2021+, ICLR 2018+, CVPR and "
@@ -198,7 +275,7 @@ def _missing_note(store, a, venues, years) -> None:
 def _fmt(a) -> str:
     if a.format:
         return a.format
-    if not a.output:
+    if not a.output or a.output == "-":
         return "text"
     from .export import EXTENSIONS
     fmt = EXTENSIONS.get(Path(a.output).suffix.lower())
@@ -214,7 +291,7 @@ def _limit(a, default: int | None = PAGE) -> int | None:
     return default if _fmt(a) == "text" and not a.output else None
 
 
-def _emit(a, papers, query: str = "", author: str = "") -> None:
+def _emit(a, papers, query: str = "", author="") -> None:
     """Write papers to -o, or print them: readable cards (or --compact/--full) on screen, else in -f's format."""
     fmt = _fmt(a)
     if fmt == "text" and not a.output:
@@ -223,8 +300,62 @@ def _emit(a, papers, query: str = "", author: str = "") -> None:
         return
     from .export import format_papers
     _write(format_papers(fmt, papers, query, author), a.output)
-    if a.output:
-        log(f"wrote {len(papers):,} papers to {a.output}")
+    _wrote(a, f"{len(papers):,} papers")
+
+
+def _zotero(fn, *args, **kw):
+    """A zotero function, its errors as one line."""
+    from .zotero import ZoteroError
+    try:
+        return fn(*args, **kw)
+    except ZoteroError as e:
+        raise SystemExit(f"error: {_CONTROL.sub(' ', str(e))}")
+
+
+def _filtering(a) -> bool:
+    return bool(getattr(a, "not_in", None) or getattr(a, "not_in_zotero", False))
+
+
+def _drop_known(a, papers: list) -> list:
+    """--not-in and --not-in-zotero: the papers that neither the .bib files nor the Zotero library have."""
+    if not _filtering(a):
+        return papers
+    from . import refs
+    entries = [e for bib in a.not_in or [] for e in refs.read_bib(bib)]  # (a missing file is an error regardless)
+    n = len(papers)
+    if papers and entries:
+        papers = refs.missing(papers, entries)
+    if papers and a.not_in_zotero:
+        from . import zotero
+        papers = _zotero(zotero.missing, papers)
+    if len(papers) < n:
+        where = " or ".join([*(a.not_in or []), *(["your Zotero library"] if a.not_in_zotero else [])])
+        log(f"left out {n - len(papers):,} already in {where}")
+    return papers
+
+
+def _zotero_cap(a, papers: list) -> None:
+    """A stray --zotero on a big search mustn't flood the library: past MAX_ZOTERO it takes --yes or -n."""
+    if getattr(a, "zotero", None) is not None and len(papers) > MAX_ZOTERO and not a.yes and a.limit is None:
+        raise SystemExit(f"error: --zotero would save {len(papers):,} papers; add --yes to save them all, or -n N "
+                         "to save fewer")
+
+
+def _save_refs(a, papers: list) -> None:
+    """--append and --zotero, after the papers are printed or written."""
+    if getattr(a, "append", None):
+        from .refs import append_bib
+        added, _ = append_bib(a.append, papers)
+        log(f"added {len(added):,} to {a.append} ({len(papers) - len(added):,} already there)")
+    if getattr(a, "zotero", None) is not None:
+        if not papers:
+            return log("nothing to save to Zotero")
+        from . import zotero
+        from .display import clean
+        saved = _zotero(zotero.save, papers, a.zotero or None)
+        log(f"saved {saved.count:,} to {clean(saved.where)}")
+        for p, why in saved.failed:
+            log(f"  not saved: {clean(p.title)}: {clean(why)}")
 
 
 def _by_venue(rows) -> str:
@@ -235,39 +366,76 @@ def _by_venue(rows) -> str:
 def _counts(store, papers) -> None:
     if len(papers) > MAX_COUNTS:
         raise SystemExit(f"error: --citations looks each paper up in OpenAlex; ask for at most {MAX_COUNTS} (-n)")
-    from .citations import citation_counts
-    citation_counts(store, papers, log=log)
+    import requests
+
+    from .citations import OverBudget, citation_counts
+    try:
+        citation_counts(store, papers, log=log)
+    except (requests.RequestException, OverBudget) as e:
+        log(f"warning: no citation counts: {_offline(e)}")
+
+
+def _explain(store, a, venues, years) -> None:
+    """--explain: the words each query term matched in scope, with counts, before the results (on stderr)."""
+    query = " ".join(a.query)
+    if not query:
+        return log("explain: no query words to explain")
+    for term, words in store.explain(query, venues=venues, years=years, title_only=a.title, track=a.track,
+                                     presentation=a.presentation, author=a.author or None, limit=None):
+        line = ", ".join(f"{w} ({n:,})" for w, n in words[:EXPLAIN_WORDS]) or "no matches in these papers"
+        if len(words) > EXPLAIN_WORDS:
+            line += f", +{len(words) - EXPLAIN_WORDS} more"
+        if len(words) > 1 and term[:1] not in "=-" and not term.endswith("*"):  # =word is the way to say just one
+            word = term.strip('"')
+            exact = f'="{word}"' if " " in word else f"={word}"
+            line += f'; {exact} matches only "{word}"'
+        log(f"explain: {term}: {line}")
 
 
 # ---------------------------------------------------------------- commands
 
 def cmd_search(store, a) -> None:
-    found, total = _find(store, a, _limit(a))
+    limit, offset = _limit(a), a.offset
+    if _filtering(a):  # every match, then those not in the .bib or Zotero yet, then the page asked for
+        found, _ = _find(store, a, None)
+        found = _drop_known(a, found)
+        total, found = len(found), found[offset:None if limit is None else offset + limit]
+    else:
+        found, total = _find(store, a, limit, offset)
+    _zotero_cap(a, found)
     query = " ".join(a.query)
     venues, years = _venues(a.venue), _years(a)
+    if a.explain:
+        _explain(store, a, venues, years)
     _missing_note(store, a, venues, years)
     if a.abstracts:
         _abstracts(store, found)
     if a.citations:
         _counts(store, found)
     _emit(a, found, query, a.author)
-    if a.output:
-        return
-    spread = ""
-    if len(found) == total:
-        from .display import summary
-        spread = summary(found) if len({(p.venue, p.year) for p in found}) > 1 else ""
-    elif total <= 5000:  # how all the matches split up: cheap to count below a few thousand
-        spread = _by_venue(store.trend(query, venues, years, a.author, a.track, a.title, presentation=a.presentation))
-    if spread:
-        log(f"by venue: {spread}")
-    if len(found) < total:
-        log(f"showing {len(found):,} of {total:,} (-n for more, -o papers.html to export)")
-    else:
-        log(f"{total:,} paper{'s' * (total != 1)}")
+    _save_refs(a, found)
+    if not a.output:
+        spread = ""
+        if len(found) == total:
+            from .display import summary
+            spread = summary(found) if len({(p.venue, p.year) for p in found}) > 1 else ""
+        elif total <= 5000 and not _filtering(a):  # how all the matches split up: cheap below a few thousand
+            spread = _by_venue(store.trend(query, venues, years, a.author, a.track, a.title,
+                                           presentation=a.presentation))
+        if spread:
+            log(f"by venue: {spread}")
+        if offset and found:
+            log(f"showing {offset + 1:,}-{offset + len(found):,} of {total:,}")
+        elif len(found) < total:
+            log(f"showing {len(found):,} of {total:,} (-n for more, -o papers.html to export)")
+        else:
+            log(f"{total:,} paper{'s' * (total != 1)}")
+    if not total and not sys.stdout.isatty():
+        raise SystemExit(1)  # like grep, so a script can tell
 
 
 def cmd_sync(store, a) -> None:
+    _needs_network("sync")
     import requests
 
     from .text import parse_years
@@ -287,6 +455,8 @@ def _abstracts(store, papers) -> None:
     n = sum(not p.abstract or not p.authors for p in papers)
     if not n:
         return
+    if _is_offline():
+        return log(f"offline: {n:,} papers have no abstract or authors stored; not fetched")
     log(f"fetching {n:,} paper pages for missing abstracts/authors (Ctrl-C is safe; progress is kept) ...")
     t = time.time()
     filled, failed = store.fetch_abstracts(papers, progress=_progress)
@@ -296,6 +466,7 @@ def _abstracts(store, papers) -> None:
 def cmd_abstracts(store, a) -> None:
     if not (a.venue or a.query or a.author):
         raise SystemExit("name a venue, a query or an author, e.g. confpapers abstracts -v CVPR -y 2024")
+    _needs_network("fetching abstracts")
     papers, _ = _find(store, a, a.limit)
     _abstracts(store, papers)
 
@@ -335,6 +506,7 @@ def cmd_pdf(store, a) -> None:
     if not (" ".join(a.query).strip() or a.author or a.venue or a.year):
         raise SystemExit('name a query, an author, a venue or a year, e.g. confpapers pdf "sparse autoencoder*" '
                          "-v icml -y 2024 -d ~/papers")
+    _needs_network("downloading PDFs")
     from . import sources
     from .display import clean, safe_url
     papers, total = _find(store, a, a.limit if a.limit is not None else PAGE)
@@ -431,20 +603,25 @@ def cmd_citations(store, a) -> None:
 def cmd_similar(store, a) -> None:
     venues, years = _scope(store, a)
     text = " ".join(a.paper)
-    seed = store.lookup(text)
+    seed, online = store.lookup(text), not _is_offline()
     if seed:
         from .display import clean
         log(f"papers like: [{clean(seed.venue)} {seed.year}] {clean(seed.title)}")
-        if not seed.abstract and seed.page:
+        if not seed.abstract and seed.page and online:
             log("  reading its abstract first ...")
     else:
         log("no stored paper has that title or id, so papers are matched to the text itself")
-    found = store.similar(seed or text, venues, years, a.track, a.limit if a.limit is not None else 20, fetch=True)
+    n = a.limit if a.limit is not None else 20
+    found = store.similar(seed or text, venues, years, a.track, n * 5 + 50 if _filtering(a) else n, fetch=online)
     if seed and not seed.abstract:
-        log("  (couldn't get its abstract, so it was matched on its title alone, which is a weak signal)")
+        log("  (" + ("couldn't get" if online else "offline: no") + " abstract, so it was matched on its title alone, "
+            "which is a weak signal)")
+    found = _drop_known(a, found)[:n]
+    _zotero_cap(a, found)
     if a.citations:
         _counts(store, found)
     _emit(a, found)
+    _save_refs(a, found)
     if not a.output:
         log(f"{len(found)} similar paper{'s' * (len(found) != 1)} (-n for more)")
 
@@ -454,14 +631,15 @@ def cmd_trend(store, a) -> None:
     if not query and not a.author:
         raise SystemExit("name a topic, e.g. confpapers trend diffusion -v ICLR NeurIPS -y 2020-2025")
     venues, years = _scope(store, a)
+    if a.explain:
+        _explain(store, a, venues, years)
     rows = store.trend(query, venues, years, a.author, a.track, a.title, presentation=a.presentation)
     if not rows:
         raise SystemExit("nothing stored for those venues and years")
-    from .export import trend_csv, trend_text
-    csv = a.format == "csv" or (not a.format and a.output and Path(a.output).suffix.lower() == ".csv")
-    _write(trend_csv(rows) if csv else trend_text(rows), a.output)
-    if a.output:
-        log(f"wrote {len(rows)} venue-years to {a.output}")
+    from .export import trend_csv, trend_json, trend_text
+    fmt = a.format or {".csv": "csv", ".json": "json"}.get(Path(a.output or "").suffix.lower(), "text")
+    _write({"csv": trend_csv, "json": trend_json}.get(fmt, trend_text)(rows), a.output)
+    _wrote(a, f"{len(rows)} venue-years")
     missing, total = store.missing_abstracts(venues, years, a.track) if query and not a.title else (0, 0)
     if missing:
         log(f"note: {missing:,} of {total:,} papers have no abstract stored, so only their titles were matched; "
@@ -469,8 +647,9 @@ def cmd_trend(store, a) -> None:
             f"confpapers abstracts{_flags(a)}")
     if a.plot is not None or a.open:
         from . import plot
+        label = query or ", ".join([a.author] if isinstance(a.author, str) else a.author)
         try:
-            path = plot.save_trend(rows, a.plot or plot.default_name(query or a.author), query or a.author,
+            path = plot.save_trend(rows, a.plot or plot.default_name(label), label,
                                    metric="count" if a.count else "share", theme=a.theme, title_only=a.title,
                                    note="titles only where abstracts are missing" if missing else "")
         except (RuntimeError, ValueError) as e:  # no browser for a .png, ...
@@ -486,6 +665,10 @@ def cmd_status(store, a) -> None:
     rows = store.db.execute("SELECT venue, year, COUNT(*), SUM(abstract<>''), SUM(authors='[]'), "
                             "SUM(presentation='oral'), SUM(presentation='spotlight'), MAX(source) "
                             "FROM papers GROUP BY venue, year ORDER BY venue, year").fetchall()
+    if a.format == "json":
+        import json
+        keys = ("venue", "year", "papers", "abstracts", "no_authors", "orals", "spotlights", "source")
+        return _write(json.dumps([dict(zip(keys, r)) for r in rows], indent=2) + "\n", None)
     print(f"{'venue':<15}{'year':<6}{'papers':>7}{'abstracts':>11}{'no authors':>12}{'oral/spot':>11}  source")
     for v, y, n, abs_, na, oral, spot, src in rows:
         talks = f"{oral}/{spot}" if oral or spot else "-"
@@ -494,10 +677,191 @@ def cmd_status(store, a) -> None:
     print("coverage: " + ", ".join(f"{v} {FIRST_YEAR[v]}+" for v in VENUES))
 
 
+def _read(source: str) -> str:
+    """The text of a file, or of stdin for -."""
+    if source.strip() == "-":
+        if sys.stdin.isatty():
+            log("reading from stdin (end with Ctrl-D) ...")
+        return sys.stdin.read()
+    return Path(source).expanduser().read_text(encoding="utf-8-sig", errors="replace")
+
+
+def _label(p) -> str:
+    from .display import clean
+    return f"[{clean(p.venue)} {p.year}] {clean(p.title)}"
+
+
+def cmd_get(store, a) -> None:
+    from . import refs
+    from .display import clean
+    ids = []
+    for x in map(str.strip, a.ids):
+        lines = _read("-").splitlines() if x == "-" else [x]
+        ids += [s for s in map(str.strip, lines) if s and s[0] not in "#%"]
+    if not ids:
+        raise SystemExit("error: no ids given")
+    papers, seen, unknown = [], set(), 0
+    for x, p in zip(ids, refs.get(store, ids)):
+        if p is None:
+            unknown += 1
+            kind, hint = refs.identify(x), ""
+            if kind and kind[0] == "key" and len(several := refs.by_cite_key(store, x)) > 1:
+                hint = f" ({len(several)} stored papers have this key, such as {_label(several[0])}; use an id or DOI)"
+            elif not kind:
+                hint = " (to look up titles, use confpapers cite)"
+            log(f"not found: {clean(x)}{hint}")
+        elif p.id not in seen:
+            seen.add(p.id)
+            papers.append(p)
+    papers = _drop_known(a, papers)[:a.limit]
+    _zotero_cap(a, papers)
+    if a.abstracts:
+        _abstracts(store, papers)
+    _emit(a, papers)
+    _save_refs(a, papers)
+    if unknown:
+        raise SystemExit(1)
+
+
+def _report(m, strict: bool) -> None:
+    """How a cite item matched, on stderr, unless it matched exactly one paper."""
+    from .display import clean
+    q = clean(m.query)[:150] or "(no title)"
+    if m.level == "exact":
+        if m.candidates:
+            log(f"same title in several venues: {q}\n  took [{clean(m.paper.venue)} {m.paper.year}]; also "
+                + ", ".join(f"[{clean(p.venue)} {p.year}]" for p in m.candidates))
+        return
+    if m.level == "close" and not strict:
+        log(f"close ({m.score:.0%}): {q}\n  -> {_label(m.paper)}")
+        return
+    log(f"not found{' (only a close match, left out by --strict)' * (m.level == 'close')}: {q}")
+    for p in ([m.paper] if m.paper else []) + m.candidates:
+        log(f"  maybe {_label(p)}")
+
+
+def cmd_cite(store, a) -> None:
+    from . import refs
+    _fmt(a)  # a bad -o fails before anything else
+    items = refs.parse_list(_read(a.source))
+    if not items:
+        raise SystemExit(f"error: no titles, ids or BibTeX entries in {'stdin' if a.source == '-' else a.source}")
+    venues, years = _scope(store, a)
+    matches = refs.resolve(store, items, venues=venues or None, years=years or None)
+    use = {"exact"} if a.strict else {"exact", "close"}
+    papers, keys = [], {}
+    for m in matches:
+        _report(m, a.strict)
+        if m.level in use and m.paper.id not in keys:
+            papers.append(m.paper)
+            keys[m.paper.id] = m.key  # a .bib entry's own key, so \cite{...} in the paper keeps working
+    papers = _drop_known(a, papers)[:a.limit]
+    _zotero_cap(a, papers)
+    if a.format or a.output or not (a.append or a.zotero is not None):  # --append or --zotero alone print nothing
+        if a.format or (a.output and a.output != "-"):
+            fmt = _fmt(a)
+        else:
+            fmt = "bibtex"
+        if fmt == "bibtex":
+            _write(refs.bibtex(papers, [keys[p.id] for p in papers])[0], a.output)
+            _wrote(a, f"{len(papers):,} entries")
+        else:
+            _emit(a, papers)
+    _save_refs(a, papers)
+    n = {level: sum(m.level == level for m in matches) for level in ("exact", "close", "none")}
+    if a.strict:
+        left = f" ({n['close']:,} close match{'es' * (n['close'] != 1)} left out by --strict)" if n["close"] else ""
+        log(f"{n['exact']:,} exact, {n['close'] + n['none']:,} not found{left}")
+    else:
+        log(f"{n['exact']:,} exact, {n['close']:,} close, {n['none']:,} not found")
+    if n["none"] or (a.strict and n["close"]):
+        raise SystemExit(1)
+
+
+def cmd_zotero(store, a) -> None:
+    from . import zotero
+    rows = zotero.status()
+    for what, ok, details in rows:
+        print(_CONTROL.sub(" ", f"{what + ':':<12}{'yes' if ok else 'no':<5}{details}"))
+    if not any(ok for what, ok, _ in rows if what != "local API"):
+        raise SystemExit(1)
+
+
+def _home(path) -> str:
+    """A path with the home folder written as ~."""
+    path, home = Path(path), Path.home()
+    return "~/" + path.relative_to(home).as_posix() if home in path.parents else str(path)
+
+
+def cmd_wiki(store, a) -> None:
+    from . import wiki
+    if a.set_default and not a.dir and a.vault is None:
+        raise SystemExit("error: --set-default saves the wiki named with --dir or --vault")
+    if folder := next((w for w in a.query if os.sep in w and Path(w).expanduser().is_dir()), None):
+        raise SystemExit(f"error: {folder} is a folder; name the wiki with --dir {folder} (words after `wiki` are a "
+                         "search)")
+    if a.lint and (a.query or a.ids):
+        raise SystemExit("error: --lint checks a whole wiki; it takes no query or --id")
+    try:
+        root, why = wiki.choose(a.dir, a.vault)
+    except wiki.VaultError as e:
+        log(f"error: {e}" + (". Your vaults:" if e.vaults else ""))
+        for v in e.vaults:
+            log(f"  {v.name:<20} {_home(v)}")
+        log("Use --vault NAME (the wiki goes in its confpapers/ folder; NAME/folder for another), or --dir FOLDER")
+        raise SystemExit(2)
+    log(f"wiki: {_home(root)}" + (f" ({why})" if why else ""))
+    if a.lint:
+        problems = wiki.lint(root, store)
+        for line in problems:
+            print(_CONTROL.sub(" ", line))
+        log(f"{len(problems)} problem{'s' * (len(problems) != 1)}" if problems else "no problems")
+        _saved(a, root)
+        if problems:
+            raise SystemExit(1)
+        return
+    if a.abstracts:
+        _needs_network("--abstracts")
+    papers = [i for x in a.ids or [] for i in (wiki.ids(_read("-")) if x.strip() == "-" else [x.strip()])]
+    query, total = " ".join(a.query), None
+    if query or a.author or a.venue or a.year or a.presentation or a.track:
+        found, total = _find(store, a, a.limit if a.limit is not None else WIKI_MAX + 1)
+        if a.limit is None and total > WIKI_MAX:
+            raise SystemExit(f"error: {total:,} papers match; add the best ones with -n N, or narrow the search")
+        _missing_note(store, a, _venues(a.venue), _years(a))
+        papers += found
+    report = wiki.build(store, root, papers, query=(query + _flags(a)).strip() or None, similar_k=a.similar,
+                        fetch=a.abstracts)
+    log(report)
+    _saved(a, root)
+    if a.open:
+        log(wiki.open_in_obsidian(root))
+    if report.skipped or total == 0:  # as with search and get: an id not found, or a search with no matches
+        raise SystemExit(1)
+
+
+def _saved(a, root) -> None:
+    """--set-default, once the wiki has been written or checked."""
+    if a.set_default:
+        from .wiki import set_default
+        log(f"saved {_home(root)} as the default wiki (in {_home(set_default(root))})")
+
+
+def cmd_skill(store, a) -> None:
+    from . import wiki
+    if a.install is None and not a.user:
+        sys.stdout.write(wiki.skill_text())
+        return
+    log(f"wrote {wiki.install_skill('~' if a.user else a.install)}")
+
+
 def cmd_serve(store, a) -> None:
     from .web import serve  # lazy: keeps CLI startup fast
+    from .wiki import locate
     try:
-        serve(a.host, a.port, store, open_browser=not a.no_browser)
+        # the default wiki (or the one this folder is in) first, then any --wiki, each once
+        wikis = list(dict.fromkeys(Path(w).expanduser().resolve() for w in [locate(), *a.wiki]))
+        serve(a.host, a.port, store, open_browser=not a.no_browser, wikis=wikis)
     except OSError as e:  # e.g. "port 8765 is already in use ..."
         raise SystemExit(f"error: {e.strerror or e}")
 
@@ -511,6 +875,8 @@ EXAMPLES = """examples:
   confpapers cited-by "LoRA: Low-Rank Adaptation of Large Language Models" -v iclr -y 2024
   confpapers similar "Denoising Diffusion Probabilistic Models" -v cvpr -y 2024
   confpapers trend "state space model" -v icml neurips iclr -y 2021-2025 --plot
+  confpapers cite reading-list.txt -o refs.bib           titles, ids or a .bib to BibTeX
+  confpapers wiki 'sparse autoencoder*' -v iclr -y 2025  notes for an agent's research wiki
   confpapers serve                                       browse in a local web page
 
 Run `confpapers COMMAND -h` for a command's options."""
@@ -518,6 +884,25 @@ Run `confpapers COMMAND -h` for a command's options."""
 QUERY = ('words that must all appear in the title or abstract, stemmed (transformer also finds "transformers"). '
          '"a phrase", OR, NOT, (a OR b) and pre* work; -word or -"a phrase" excludes; =word matches exactly as '
          "written (=agentic doesn't find agent; =agentic* is a prefix; -=agentic excludes)")
+
+EXPLAIN = "first show which words each query term matched, with counts (on stderr)"
+
+CITE_NOTES = """examples:
+  confpapers cite reading-list.txt -o refs.bib
+  confpapers cite old.bib --strict -o clean.bib      keeps each entry's own key
+  confpapers cite titles.txt --append paper/refs.bib --zotero Thesis
+  confpapers cite - -v neurips -y 2017               reads the list from stdin"""
+
+WIKI_NOTES = """Which wiki, the first that applies: --dir; --vault; the wiki the current folder
+is in (or a parent of it); $CONFPAPERS_WIKI; the default saved with --set-default;
+~/confpapers-wiki. Every run names it first on stderr.
+
+examples:
+  confpapers wiki 'sparse autoencoder*' -v icml neurips iclr -y 2023-2026
+  confpapers similar ICLR-2025/42ef3308c230942d223c411adf182c88 -n 10 -f jsonl | confpapers wiki --id -
+  confpapers wiki --abstracts          fetch the missing abstracts and refresh the notes
+  confpapers wiki --lint               list what to fix; exit status 1 if anything
+  confpapers wiki --vault Research --set-default --open    in an Obsidian vault, from now on"""
 
 QUERY_NOTES = """Quote the whole query when it has phrases or exclusions:
   confpapers search 'diffusion -video -"text to video"' -v iclr -y 2024
@@ -534,18 +919,25 @@ def parser() -> argparse.ArgumentParser:
                                  description="Find, read and cite ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP "
                                              "papers by venue and year.")
     ap.add_argument("--version", action=_Version)
+    ap.add_argument("--offline", action="store_true",
+                    help="use only what is stored and never the network (also CONFPAPERS_OFFLINE=1)")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     s = sub.add_parser("search", help="find papers; downloads the venue and year on first use", formatter_class=raw,
                        epilog=QUERY_NOTES,
                        description="Find papers. If both -v and -y are given, venue-years that aren't stored yet are\n"
-                                   "downloaded first; otherwise only what is stored is searched.")
+                                   "downloaded first; otherwise only what is stored is searched. A query of - is\n"
+                                   "read from stdin. When nothing matches and the output isn't a terminal, the\n"
+                                   "exit status is 1, as with grep.")
     s.add_argument("query", nargs="*", help=QUERY)
     _scope_options(s)
     _filter_options(s)
     _output_options(s)
+    s.add_argument("--offset", type=count, default=0, metavar="N", help="skip the first N matches (to page with -n)")
     s.add_argument("--abstracts", action="store_true", help="fetch missing abstracts for the papers shown")
     s.add_argument("--citations", action="store_true", help="add citation counts from OpenAlex (free; cached 7 days)")
+    s.add_argument("--explain", action="store_true", help=EXPLAIN)
+    _refs_options(s)
     s.set_defaults(run=cmd_search)
 
     s = sub.add_parser("cited-by", help="papers that cite a paper (from OpenAlex)",
@@ -563,12 +955,41 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("similar", help="papers like a given paper or text",
                        description="Papers sharing the most distinctive words with a stored paper (its title "
                                    "counts most), or with any text such as your own abstract.")
-    s.add_argument("paper", nargs="+", help="a stored paper's title or id, or any text such as your abstract")
+    s.add_argument("paper", nargs="+", help="a stored paper's title or id, or any text such as your abstract "
+                                            "(- reads it from stdin)")
     _scope_options(s)
     s.add_argument("-t", "--track", nargs="+", help='e.g. main, demo, industry, "datasets and benchmarks"')
     _output_options(s, "how many papers (default: 20)")
     s.add_argument("--citations", action="store_true", help="add citation counts from OpenAlex (free; cached 7 days)")
+    _refs_options(s)
     s.set_defaults(run=cmd_similar)
+
+    s = sub.add_parser("get", help="show stored papers by id, DOI, URL, arXiv id or BibTeX key",
+                       description="Stored papers by id (as in -f json), DOI, official paper URL (proceedings page or "
+                                   "PDF, ACL Anthology, OpenReview), arXiv id or URL (where the store links it), or "
+                                   "a BibTeX key as confpapers writes it (vaswani2017attention) when only one stored "
+                                   "paper has it. Only the store is read. Ids not found are listed on stderr and the "
+                                   "exit status is 1.")
+    s.add_argument("ids", nargs="+", metavar="ID", help="ids, DOIs, URLs or keys (- reads them from stdin, one a line)")
+    _output_options(s, "at most this many papers (default: all of them)")
+    s.add_argument("--abstracts", action="store_true", help="fetch missing abstracts for these papers")
+    _refs_options(s)
+    s.set_defaults(run=cmd_get)
+
+    s = sub.add_parser("cite", help="turn a list of titles or ids, or a .bib file, into BibTeX", formatter_class=raw,
+                       epilog=CITE_NOTES,
+                       description="Match each line of a file (a title, id, DOI, URL or arXiv id) or each entry of a\n"
+                                   ".bib file to a stored paper, and print BibTeX with each venue's official details.\n"
+                                   "Exact: the same title ignoring case and punctuation, or the same id or link.\n"
+                                   "Close: a near-identical title (a typo, a plural, a missing subtitle); used, and\n"
+                                   "listed on stderr to check. Unmatched items are listed with likely papers, and\n"
+                                   "the exit status is 1. Only the store is read.")
+    s.add_argument("source", metavar="FILE", help="a text file with one item a line, a .bib file, or - for stdin")
+    _scope_options(s, "only match titles to papers from these venues", "only match titles to papers from these years")
+    s.add_argument("--strict", action="store_true", help="use exact matches only; close ones count as not found")
+    _output_options(s, "at most this many papers", default="bibtex")
+    _refs_options(s)
+    s.set_defaults(run=cmd_cite)
 
     s = sub.add_parser("trend", help="how many papers match a topic, per venue and year", formatter_class=raw,
                        epilog=QUERY_NOTES,
@@ -578,8 +999,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("query", nargs="*", help=QUERY)
     _scope_options(s)
     _filter_options(s, sort=False)
-    s.add_argument("-f", "--format", choices=["text", "csv"], help="default: from -o's extension, else text")
-    s.add_argument("-o", "--output", metavar="FILE", help="write to a file (.csv for a spreadsheet)")
+    s.add_argument("-f", "--format", choices=["text", "csv", "json"], help="default: from -o's extension, else text")
+    s.add_argument("-o", "--output", metavar="FILE", help="write to a file (.csv for a spreadsheet, .json), or - for "
+                                                          "stdout")
+    s.add_argument("--explain", action="store_true", help=EXPLAIN)
     s.add_argument("--plot", nargs="?", const="", metavar="FILE",
                    help="also save a chart (default: trend-QUERY.svg here): .svg (animated in a browser), .png "
                         "(needs Chrome, Chromium, Edge or Brave) or .html (chart and table)")
@@ -589,7 +1012,7 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(run=cmd_trend)
 
     s = sub.add_parser("abstracts", help="fetch missing abstracts from the papers' official pages",
-                       formatter_class=raw, epilog=QUERY_NOTES,
+                       formatter_class=raw, epilog=QUERY_NOTES.replace(" -fjson,", ""),
                        description="Read missing abstracts (and missing authors) of the matching papers from their\n"
                                    "official pages, one request each. Name a venue, a query or an author.\n"
                                    "Progress is saved as it goes, so Ctrl-C and rerunning is fine.")
@@ -599,7 +1022,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--limit", type=count, metavar="N", help="at most this many papers (default: every match)")
     s.set_defaults(run=cmd_abstracts)
 
-    s = sub.add_parser("pdf", help="download PDFs of matching papers", formatter_class=raw, epilog=QUERY_NOTES,
+    s = sub.add_parser("pdf", help="download PDFs of matching papers", formatter_class=raw,
+                       epilog=QUERY_NOTES.replace(" -fjson,", ""),
                        description=f"Download the PDFs of the first {PAGE} matches (-n for more) from the "
                                    "proceedings\nsites. Name a query, an author, a venue or a year. When there is no "
                                    "official\nPDF a script may fetch, the arXiv version is saved as ..._arXiv.pdf "
@@ -614,6 +1038,51 @@ def parser() -> argparse.ArgumentParser:
                    help="don't fall back to arXiv versions when the official PDF can't be downloaded")
     s.set_defaults(run=cmd_pdf)
 
+    s = sub.add_parser("wiki", help="add papers to a research wiki of markdown notes for an agent, or check one",
+                       formatter_class=raw, epilog=WIKI_NOTES,
+                       description="Add papers to a research wiki of markdown notes: a note per paper in papers/,\n"
+                                   "index.md, refs.bib and log.md, plus AGENTS.md and CLAUDE.md (the conventions an\n"
+                                   "agent follows) when they're missing. Pages in wiki/ are never touched. Takes a\n"
+                                   "query and the filters of search (every match; -n N for the best N), or --id;\n"
+                                   "with neither it refreshes the wiki. Notes have Obsidian-style properties, so the\n"
+                                   "wiki can live in an Obsidian vault (--vault). Nothing goes online but a first\n"
+                                   "download of venue-years named with -v and -y, and --abstracts. The exit status\n"
+                                   "is 1 if an id isn't stored or the search matches nothing.")
+    s.add_argument("query", nargs="*", help=QUERY)
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--dir", metavar="DIR", help="the wiki's folder (created if needed)")
+    g.add_argument("--vault", nargs="?", const="", metavar="NAME",
+                   help="the confpapers/ folder of the Obsidian vault NAME (NAME/folder for another folder in it; "
+                        "no NAME: your only vault). Put it after the query")
+    s.add_argument("--set-default", action="store_true",
+                   help="remember --dir or --vault as the wiki to use when none is named")
+    s.add_argument("--open", action="store_true", help="then open the wiki in Obsidian")
+    _scope_options(s)
+    _filter_options(s)
+    s.add_argument("-n", "--limit", type=count, metavar="N",
+                   help=f"add the best N matches (default: every match, at most {WIKI_MAX:,})")
+    s.add_argument("--id", nargs="+", dest="ids", metavar="ID",
+                   help="add these papers by id; - reads ids, or the JSON or JSON Lines of -f json/jsonl, from stdin")
+    s.add_argument("--similar", type=count, default=5, metavar="K",
+                   help="similar papers each note lists from the wiki, and as many from the rest of the store "
+                        "(default: 5)")
+    s.add_argument("--abstracts", action="store_true",
+                   help="first fetch the wiki's missing abstracts from the papers' official pages (one request each)")
+    s.add_argument("--lint", action="store_true",
+                   help="check the wiki instead: broken [[links]], citation keys missing from refs.bib, orphan "
+                        "pages, edited or stale notes (exit status 1 if any)")
+    s.set_defaults(run=cmd_wiki)
+
+    s = sub.add_parser("skill", help="print or install the Agent Skill that teaches coding agents confpapers",
+                       description="Print SKILL.md, the Agent Skill that teaches Claude Code (and other agents that "
+                                   "read skills) to search, check and cite with confpapers, or install it.")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--install", nargs="?", const=".", metavar="DIR",
+                   help="write it to DIR/.claude/skills/confpapers/SKILL.md (DIR: default .)")
+    g.add_argument("--user", action="store_true",
+                   help="write it to ~/.claude/skills/confpapers/SKILL.md, for all your projects")
+    s.set_defaults(run=cmd_skill, uses_store=False)
+
     s = sub.add_parser("sync", help="download paper lists ahead of time")
     s.add_argument("venues", nargs="+", help=f"{', '.join(VENUES)}, or all")
     s.add_argument("years", help="2024, 2020-2023, or 2019,2022-2024")
@@ -622,12 +1091,22 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(run=cmd_sync)
 
     s = sub.add_parser("status", help="show what is stored")
+    s.add_argument("-f", "--format", choices=["text", "json"], default="text", help="default: text")
     s.set_defaults(run=cmd_status)
+
+    s = sub.add_parser("zotero", help="check whether papers can be saved to Zotero, and how",
+                       description="Checks, without changing anything, the ways papers reach Zotero: the running "
+                                   "Zotero app (for --zotero), its local API (for --not-in-zotero; Zotero 7, "
+                                   "Settings > Advanced) and a zotero.org key (ZOTERO_API_KEY).")
+    s.set_defaults(run=cmd_zotero, uses_store=False)
 
     s = sub.add_parser("serve", help="search and browse your papers in a local web page")
     s.add_argument("-p", "--port", type=int, default=8765, help="default: 8765")
     s.add_argument("--host", default="127.0.0.1", help="address to listen on (default: this computer only)")
     s.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+    s.add_argument("--wiki", action="append", default=[], metavar="DIR",
+                   help="also let the page add papers to the wiki in DIR (repeatable); your default wiki is always "
+                        "offered (see confpapers wiki -h)")
     s.set_defaults(run=cmd_serve)
     return ap
 
@@ -642,7 +1121,7 @@ _EXCLUDE = re.compile(r"""-(?:[^\W\d_]{3,}[\w'-]*        # -video, -GANs
                              |=.+                       # -=agentic
                              |[^-].*\s.*)               # '-two words'
                        """, re.VERBOSE)
-_QUERY_COMMANDS = {"search", "trend", "abstracts", "pdf", "similar"}
+_QUERY_COMMANDS = {"search", "trend", "abstracts", "pdf", "similar", "wiki"}
 _VENUE_KEYS = {re.sub("[^A-Z]", "", v.upper()) for v in VENUES} | {"NIPS", "FINDINGS", "ALL"}  # + sources._ALIASES
 _ATTACHED = {"v": lambda s: all(re.sub("[^A-Z]", "", x.upper()) in _VENUE_KEYS for x in s.split(",")),
              "y": re.compile(r"\d{4}[\d,.:-]*").fullmatch,
@@ -656,6 +1135,16 @@ def _excluded(arg: str) -> bool:
     """Whether a command-line word is a query term to leave out (-video), not an option (-vICML)."""
     attached = _ATTACHED.get(arg[1:2])
     return bool(_EXCLUDE.fullmatch(arg)) and not (attached and attached(arg[2:]))
+
+
+def _stdin() -> str:
+    """The text on stdin, for a query or paper given as -."""
+    if sys.stdin.isatty():
+        log("reading from stdin (end with Ctrl-D) ...")
+    text = " ".join(sys.stdin.read().split())
+    if not text:
+        raise SystemExit("error: - means read from stdin, but stdin was empty")
+    return text
 
 
 class _Version(argparse.Action):
@@ -676,18 +1165,26 @@ class _Version(argparse.Action):
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else list(argv)
+    offline = "--offline" in argv  # anywhere on the line, not only before the command
+    argv = [x for x in argv if x != "--offline"]
     if argv and argv[0] in _QUERY_COMMANDS:
         argv = argv[:1] + [" " + x if _excluded(x) else x for x in argv[1:]]
-    a = parser().parse_args(argv)
+    a = parser().parse_args(["--offline"] * offline + argv)
     for name in ("query", "paper"):
         if isinstance(getattr(a, name, None), list):
-            setattr(a, name, [x.strip() for x in getattr(a, name)])
+            setattr(a, name, [_stdin() if x.strip() == "-" else x.strip() for x in getattr(a, name)])
+    if hasattr(a, "author"):  # "" for none, a name, or a list of names: papers by all of them
+        names = list(dict.fromkeys(filter(None, map(str.strip, a.author or []))))
+        a.author = names[0] if len(names) == 1 else names or ""
     for word in filter(None, map(str.strip, getattr(a, "exclude", None) or [])):  # --exclude WORD is -WORD
         a.query.append("-" + (f'"{word}"' if " " in word and word[0] not in '"=' else word))
     import warnings
     warnings.showwarning = lambda m, *_, **__: log(f"warning: {m}")
+    was = os.environ.get("CONFPAPERS_OFFLINE")
+    if a.offline:  # sources.http_get refuses every request while this is set
+        os.environ["CONFPAPERS_OFFLINE"] = "1"
     try:
-        a.run(Store(), a)
+        a.run(Store() if getattr(a, "uses_store", True) else None, a)
     except KeyboardInterrupt:
         raise SystemExit("\nstopped")
     except BrokenPipeError:  # e.g. piped into head: stop quietly
@@ -696,13 +1193,18 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as e:  # bad venue or year names, OverBudget, ...
         raise SystemExit(f"error: {_CONTROL.sub(' ', str(e))}")
     except OSError as e:  # requests' errors, an -o, --plot or -d path that can't be written, ...
-        msg = f"{e.filename}: {e.strerror}" if e.filename and e.strerror else str(e)
+        msg = f"{e.filename}: {e.strerror}" if e.filename and e.strerror else _offline(e)
         raise SystemExit(f"error: {_CONTROL.sub(' ', msg)}")
     except Exception as e:
         import sqlite3
         if isinstance(e, sqlite3.OperationalError):
             raise SystemExit(f"error: {e}" + (" (check the query syntax)" if "fts5" in str(e) else ""))
         raise
+    finally:
+        if a.offline and was is None:
+            del os.environ["CONFPAPERS_OFFLINE"]
+        elif a.offline:
+            os.environ["CONFPAPERS_OFFLINE"] = was
 
 
 if __name__ == "__main__":

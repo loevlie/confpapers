@@ -81,6 +81,8 @@ def _fmt(v: float, share: bool, step: float | None = None, dec: int = 1) -> str:
         while d < 3 and abs(step * 10 ** d - round(step * 10 ** d)) > 1e-9:
             d += 1
         return f"{v:.{d}f}%"
+    if 0 < v < 0.5 / 10 ** dec:  # a few papers are never "0.0%"
+        return f"<{10 ** -dec:.{dec}f}%"
     return f"{v:.{dec}f}%"
 
 
@@ -166,8 +168,12 @@ def _wrap(text: str, width: int, lines: int = 2) -> list[str]:
 # ---------------------------------------------------------------- the chart
 
 
+FALLEN = 0.75  # a last value below this fraction of the peak is a fall from the peak, whatever the first year was
+
+
 def _headline(years, combined, share, dec: int = 1) -> tuple[str, str, str]:
-    """(emoji, big number, the line under it)."""
+    """(emoji, big number, the line under it). The last year is compared with the peak when it is well below it
+    (a topic that boomed and faded is falling, however small it started), else with the first year."""
     vals = [(y, _value(combined[y], share)) for y in years if combined[y][1]]
     if not vals:
         return "🤷", "–", "nothing stored in this scope"
@@ -176,27 +182,18 @@ def _headline(years, combined, share, dec: int = 1) -> tuple[str, str, str]:
 
     def f(v):
         return _fmt(v, share, dec=dec)
-    if peak_v == 0:
-        emoji = "🤷"
-    elif v1 >= 3 * max(v0, 1e-9) and v1 > 0 and len(vals) > 1:
-        emoji = "🚀"
-    elif len(vals) > 1 and v1 > v0 * 1.1:
-        emoji = "📈"
-    elif len(vals) > 1 and v1 < v0 * 0.9:
-        emoji = "📉"
-    else:
-        emoji = "✨"
-    unit = "of papers" if share else "papers"
+    unit = f"{'of papers' if share else 'papers'} in {y1}"
     first = next((y for y, v in vals if v > 0), None)
     if len(vals) == 1 or first is None:
-        sub = f"{unit} in {y1}"
-    elif peak_y != y1 and peak_v > v1 * 1.1:
-        sub = f"{unit} in {y1} · peak {f(peak_v)} in {peak_y}"
-    elif v0 == 0:
-        sub = f"{unit} in {y1} · first in {first}"
-    else:
-        sub = f"{unit} in {y1} · {'up' if v1 >= v0 else 'down'} from {f(v0)} in {y0}"
-    return emoji, f(v1), sub
+        return ("🤷" if peak_v == 0 else "✨"), f(v1), unit
+    if v1 < peak_v * FALLEN:
+        return "📉", f(v1), f"{unit} · down from {f(peak_v)} in {peak_y}"
+    emoji = "🚀" if v1 >= 3 * v0 else "📈" if v1 > v0 * 1.1 else "📉" if v1 < v0 * 0.9 else "✨"
+    if peak_y not in (y0, y1) and peak_v > v1 * 1.1:
+        return emoji, f(v1), f"{unit} · peak {f(peak_v)} in {peak_y}"
+    if v0 == 0:
+        return emoji, f(v1), f"{unit} · first in {first}"
+    return emoji, f(v1), f"{unit} · {'up' if v1 >= v0 else 'down'} from {f(v0)} in {y0}"
 
 
 def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme: str = "dark",
@@ -260,9 +257,11 @@ def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme:
     a(f'<rect width="{W}" height="{H}" fill="url(#blob1)"/><rect width="{W}" height="{H}" fill="url(#blob2)"/>')
 
     # --- header
-    q = _short(query, 46) if query else "every paper"
-    a(f'<text x="{pad}" y="78" font-size="44" font-weight="800" fill="{t["ink"]}" letter-spacing="-1">'
-      f'<tspan>{emoji} </tspan><tspan>{_esc("“" + q + "”" if query else q)}</tspan></text>')
+    q = " ".join(_CTRL.sub("", query).split()) or "every paper"
+    size = 44 if len(q) <= 24 else max(30, round(44 * 24 / len(q)))  # smaller for a long query, then cut to fit
+    q = _short(q, round(24 * 44 / size))  # left of the headline box
+    a(f'<text x="{pad}" y="78" font-size="{size}" font-weight="800" fill="{t["ink"]}" letter-spacing="-1">'
+      f'<tspan>{emoji} </tspan><tspan>{_esc("“" + q + "”" if query.strip() else q)}</tspan></text>')
     names = ", ".join(venues[:-1]) + (" and " if len(venues) > 1 else "") + venues[-1]
     basis = "titles" if title_only else "titles and abstracts"
     sub = (f"Share of {names} papers whose {basis} match, by year" if share
@@ -304,8 +303,8 @@ def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme:
           f'style="font-variant-numeric:tabular-nums">{_fmt(v, share, step)}</text>')
         k += 1
     every = max(1, math.ceil(len(years) / 14))
-    for i, y in enumerate(years):
-        if i % every == 0 or y == years[-1]:
+    for i, y in enumerate(years):  # every few years, and the last one (with room before it: not "20252026")
+        if (i % every == 0 and len(years) - 1 - i >= every / 2) or y == years[-1]:
             a(f'<text x="{X(y):.1f}" y="{bottom + 26}" font-size="13" text-anchor="middle" fill="{t["ink2"]}">{y}</text>')
     for run in _runs(pts_all):
         p = [(X(y), Y(v)) for y, v in run]
@@ -321,12 +320,14 @@ def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme:
         a(f'<circle cx="{X(ly):.1f}" cy="{Y(lv):.1f}" r="7" fill="{h2}" stroke="{t["card"]}" stroke-width="3" class="pop"/>')
         a(f'<text x="{X(ly) + 14:.1f}" y="{Y(lv) + 5:.1f}" font-size="16" font-weight="700" fill="{t["ink"]}">{_esc(_fmt(lv, share, dec=dec))}</text>')
         if py != ly and pv > 0 and pv > lv * 1.1:
+            # above the dot, or beside it when it's the first year (clear of the axis labels)
+            tx, ty, anchor = (X(py) + 14, Y(pv) + 5, "start") if py == years[0] else (X(py), Y(pv) - 16, "middle")
             a(f'<circle cx="{X(py):.1f}" cy="{Y(pv):.1f}" r="6" fill="{h1}" stroke="{t["card"]}" stroke-width="3" class="pop"/>'
-              f'<text x="{X(py):.1f}" y="{Y(pv) - 16:.1f}" font-size="14" font-weight="600" text-anchor="middle" '
+              f'<text x="{tx:.1f}" y="{ty:.1f}" font-size="14" font-weight="600" text-anchor="{anchor}" '
               f'fill="{t["ink"]}">peak · {_esc(_fmt(pv, share, dec=dec))}</text>')
     for y, v in vals:  # hover targets: much bigger than the line
         h, n = combined[y]
-        tip = f"{y}: {100 * h / n:.{max(dec, 1)}f}% — {h:,} of {n:,} papers"
+        tip = f"{y}: {_fmt(100 * h / n, True, dec=dec)} — {h:,} of {n:,} papers"
         a(f'<rect x="{X(y) - max(12, (right - left) / span / 2):.1f}" y="{top - 20}" '
           f'width="{max(24, (right - left) / span):.1f}" height="{hero_h + 20}" fill="transparent" class="hit">'
           f'<title>{_esc(tip)}</title></rect>')
@@ -351,7 +352,7 @@ def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme:
               f'<text x="{cx + 38:.1f}" y="{cy + 33}" font-size="15" font-weight="700" fill="{t["ink"]}">{_esc(_short(v, 22))}</text>')
             if last:
                 hits, total = per[v][last[0]]
-                other = f"{hits:,} papers in {last[0]}" if share else f"{100 * hits / total:.{vdec}f}% of {last[0]} papers"
+                other = f"{hits:,} paper{'s' * (hits != 1)} in {last[0]}" if share else f"{_fmt(100 * hits / total, True, dec=vdec)} of {last[0]} papers"
                 a(f'<text x="{cx + card_w - 20:.1f}" y="{cy + 36}" font-size="24" font-weight="800" text-anchor="end" '
                   f'fill="{t["ink"]}">{_esc(_fmt(last[1], share, dec=vdec))}</text>'
                   f'<text x="{cx + card_w - 20:.1f}" y="{cy + 56}" font-size="12" text-anchor="end" fill="{t["ink2"]}">'
@@ -381,7 +382,7 @@ def trend_svg(rows: list[Row], query: str = "", *, metric: str = "share", theme:
             for y, x in vs:
                 hits, total = per[v][y]
                 a(f'<rect x="{sx(y) - 10:.1f}" y="{st - 6}" width="20" height="{sb - st + 12}" fill="transparent">'
-                  f'<title>{_esc(f"{v} {y}: {100 * hits / total:.{vdec}f}% — {hits:,} of {total:,} papers")}</title></rect>')
+                  f'<title>{_esc(f"{v} {y}: {_fmt(100 * hits / total, True, dec=vdec)} — {hits:,} of {total:,} papers")}</title></rect>')
             a("</g>")
 
     # --- footer
@@ -411,7 +412,7 @@ def trend_html(rows: list[Row], query: str = "", **kw) -> str:
     head = "".join(f"<th>{_esc(v)}</th>" for v in venues) + ("<th>all</th>" if len(venues) > 1 else "")
 
     def cell(c):
-        return f"<td>{c[0]:,} <span>{100 * c[0] / c[1]:.1f}%</span></td>" if c and c[1] else "<td>–</td>"
+        return f"<td>{c[0]:,} <span>{_esc(_fmt(100 * c[0] / c[1], True))}</span></td>" if c and c[1] else "<td>–</td>"
 
     body = "".join(f"<tr><th>{y}</th>" + "".join(cell(per[v].get(y)) for v in venues)
                    + (cell(combined[y]) if len(venues) > 1 else "") + "</tr>" for y in years)
@@ -463,8 +464,11 @@ def _png(svg: str, path: Path, scale: int = 2) -> None:
         src = Path(d, "chart.html")
         src.write_text(page, encoding="utf-8")
         out = Path(d, "chart.png")
+        # The last two make Chrome draw the whole page before the screenshot: once in about 20 runs without them,
+        # the bottom of the chart came out blank.
         cmd = [exe, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
                "--no-default-browser-check", f"--user-data-dir={Path(d, 'profile')}",
+               "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
                f"--force-device-scale-factor={scale}", f"--window-size={w},{h}",
                f"--screenshot={out}", src.as_uri()]
         try:

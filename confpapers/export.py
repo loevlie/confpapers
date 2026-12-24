@@ -101,16 +101,28 @@ def _row(p: Paper, fields: list[str]) -> dict:
     return {k: d[k] for k in fields}
 
 
+def record(p: Paper, fields: list[str]) -> dict:
+    """A paper as the JSON and JSON Lines exports write it: the fields asked for (FIELDS, plus the OPTIONAL ones some
+    paper in the list has), then doi, cite_key (the BibTeX key the paper gets when exported on its own), code (the
+    code links in its abstract, as display.paper_links finds them) and has_abstract, which save a program a lookup."""
+    r = _row(p, fields)
+    r.setdefault("doi", p.doi or "")
+    r["cite_key"] = bib_key(p)
+    r["code"] = [url for label, url, _ in _links(p, search=False) if label == "Code"]
+    r["has_abstract"] = bool(clean(p.abstract))
+    return r
+
+
 def as_json(ps: list[Paper]) -> str:
     ps = _safe(ps)
     fields = _fields(ps)
-    return json.dumps([_row(p, fields) for p in ps], ensure_ascii=False, indent=2) + "\n"
+    return json.dumps([record(p, fields) for p in ps], ensure_ascii=False, indent=2) + "\n"
 
 
 def as_jsonl(ps: list[Paper]) -> str:
     ps = _safe(ps)
     fields = _fields(ps)
-    return "".join(json.dumps(_row(p, fields), ensure_ascii=False) + "\n" for p in ps)
+    return "".join(json.dumps(record(p, fields), ensure_ascii=False) + "\n" for p in ps)
 
 
 def as_csv(ps: list[Paper]) -> str:
@@ -135,14 +147,18 @@ def _md_url(url: str) -> str:
     return url.replace("(", "%28").replace(")", "%29")
 
 
-def as_md(ps: list[Paper], abstracts: bool = True) -> str:
-    """A numbered reading list: linked title, venue and year, authors, links, and the abstract folded away
-    in a <details> block (GitHub, Obsidian and VS Code show it collapsed)."""
+_TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
+
+
+def as_md(ps: list[Paper], abstracts: bool = True, start: int = 1) -> str:
+    """A reading list in plain Markdown that reads the same raw, on GitHub, in Obsidian, VS Code or Slack: a
+    numbered heading per paper (linked title), a line with venue, year and authors, a line of links, and the
+    abstract as a quote. start: the first paper's number."""
     ps = _safe(ps)
     out = []
-    for i, p in enumerate(ps, 1):
+    for i, p in enumerate(ps, start):
         title, url = _md(p.title) or "(untitled)", safe_url(p.url)
-        head = f"**[{title}]({_md_url(url)})**" if url else f"**{title}**"
+        head = f"## {i}. [{title}]({_md_url(url)})" if url else f"## {i}. {title}"
         meta = [_md(x) for x in (_venue_label(p), _presentation(p), _track(p), _cites(p)) if x]
         names = short_authors(p.authors, most=10)
         who = join_names(["…" if n is None else _md(n) for n in names], names) or "authors unknown"
@@ -151,44 +167,83 @@ def as_md(ps: list[Paper], abstracts: bool = True) -> str:
             who += f" ({total} authors)"
         links = [(label, u) for label, u, kind in _links(p) if not (kind == "page" and u == url)
                  and label not in ("Semantic Scholar", "arXiv search")]
-        lines = [f"{i}. {head} \\", f"   {' · '.join(meta)} · {who}"]
+        parts = [head, " · ".join(meta + [who])]
         if links:
-            lines[-1] += " \\"
-            lines.append("   " + " · ".join(f"[{_md(label)}]({_md_url(u)})" for label, u in links))
+            parts.append(" · ".join(f"[{_md(label)}]({_md_url(u)})" for label, u in links))
         if abstracts and clean(p.abstract):
-            text = html.escape(clean(p.abstract), quote=False)
-            lines += ["", "   <details><summary>Abstract</summary>", "", f"   {text}", "", "   </details>"]
-        out.append("\n".join(lines) + "\n")
+            # Only a "<" that could open an HTML tag is escaped, so no HTML gets through while math ($x_i < y$,
+            # \\alpha) stays as written for viewers that render it; a leading "#" can't make the quote a heading.
+            text = _TAG_START.sub("&lt;", clean(p.abstract))
+            parts.append("> " + ("\\" + text if text.startswith("#") else text))
+        out.append("\n\n".join(parts) + "\n")
     return "\n".join(out)
 
 
 # ---------------------------------------------------------------- BibTeX
 
 _SUFFIX = {"jr", "sr", "ii", "iii", "iv"}
+# Words that say nothing about what a paper is about, skipped when choosing its key word.
+_FILLER = {"towards", "toward", "with", "from", "into", "onto", "upon", "over", "about", "beyond", "through",
+           "without", "within", "when", "what", "where", "which", "while", "does", "this", "that", "these", "those",
+           "their", "your"}
+_PLAIN = re.compile(r"[a-z0-9]+").fullmatch  # keys must be ASCII; norm_title keeps CJK, for instance
+_KEY_WORDS = 3  # most title words in a key
 
 
-def bib_key(p: Paper) -> str:
-    """Google Scholar style: first author's last name, year, first title word longer than three letters
-    (vaswani2017attention). Unchanged from earlier versions, so re-exported entries keep their keys."""
+def _key_head(p) -> str:
+    """The first author's last name and the year: lee2024."""
     names = p.authors[0].split() if p.authors else []
     while len(names) > 1 and norm_title(names[-1]) in _SUFFIX:
         names.pop()
     last = norm_title(names[-1]) if names else ""
-    word = next((w for w in map(norm_title, p.title.split()) if len(w) > 3), "paper")
-    plain = lambda s: re.fullmatch(r"[a-z0-9]+", s)  # keys must be ASCII; norm_title keeps CJK, for instance
-    return f"{last if plain(last) else 'anon'}{p.year}{word if plain(word) else 'paper'}"
+    return f"{last if _PLAIN(last) else 'anon'}{p.year}"
+
+
+def _key_words(title: str):
+    """The title's words that can go in a key, in order: four or more letters, ASCII, not filler."""
+    for w in map(norm_title, title.split()):
+        if len(w) > 3 and w not in _FILLER and _PLAIN(w):
+            yield w
+
+
+def bib_key(p: Paper, words: int = 1) -> str:
+    """Google Scholar style: first author's last name, year, and the first title word of four or more letters
+    that isn't filler such as "towards" or "with" (vaswani2017attention). words=2 adds the next such word."""
+    return _key_head(p) + ("".join(itertools.islice(_key_words(p.title), words)) or "paper")
 
 
 def _bib_keys(ps: list[Paper]) -> list[str]:
-    """Unique keys. Among papers that would share one, the first by id keeps it and the rest get b, c, ...,
-    so a paper's key doesn't depend on the order of the list."""
-    base = [bib_key(p) for p in ps]
+    """Unique keys, each a function of its own paper. A paper's key is bib_key(p) unless another paper in the
+    list has the same one; then each of them takes its next title words, up to three, until they differ
+    (lee2024learningthings and lee2024learningother, never a letter that depends on how many others there are).
+    Only papers whose first three key words are the same get b, c, ... after the first by id. The list's order
+    never changes a key."""
+    n = [1] * len(ps)
+    keys = [bib_key(p) for p in ps]
+    words: dict[int, tuple[str, ...]] = {}  # the key words a key may use, only for papers that share a key
+
+    def all_words(i: int) -> tuple[str, ...]:
+        if i not in words:
+            words[i] = tuple(itertools.islice(_key_words(ps[i].title), _KEY_WORDS))
+        return words[i]
+
     groups: dict[str, list[int]] = {}
-    for i, k in enumerate(base):
+    for i, k in enumerate(keys):
         groups.setdefault(k, []).append(i)
-    keys, used = list(base), set(base)
-    for k, idx in groups.items():
-        if len(idx) == 1:
+    check = set(groups)
+    while check:  # every round, all the papers that still share a key and can be told apart take one more word
+        grow = [i for k in check if len(g := groups[k]) > 1 and len({all_words(j) for j in g}) > 1
+                for i in g if n[i] < len(all_words(i))]
+        check = set()
+        for i in grow:
+            groups[keys[i]].remove(i)
+            n[i] += 1
+            keys[i] = bib_key(ps[i], n[i])
+            groups.setdefault(keys[i], []).append(i)
+            check.add(keys[i])
+    used = set(keys)
+    for k, idx in groups.items():  # the same key words: the same title, or nearly
+        if len(idx) < 2:
             continue
         suffixes = (chr(98 + n) if n < 25 else str(n + 2) for n in itertools.count())  # b ... z, 27, 28 ...
         for i in sorted(idx, key=lambda i: (ps[i].id, ps[i].title))[1:]:
@@ -288,12 +343,27 @@ def trend_text(rows: list[tuple[str, int, int, int]]) -> str:
         cell["all", y] = (sum(n for n, _ in got), sum(t for _, t in got))
     def show(v, y):
         n, total = cell.get((v, y), (0, 0))
-        return f"{n:,} {100 * n / total:4.1f}%" if total else "-"
+        return f"{n:,} {share_text(n, total, 1, 4)}" if total else "-"
 
     width = max([16] + [len(v) + 2 for v in cols])
     lines = ["year" + "".join(f"{v:>{width}}" for v in cols)]
     lines += [f"{y:<4}" + "".join(f"{show(v, y):>{width}}" for v in cols) for y in years]
     return "\n".join(lines) + "\n"
+
+
+def share_text(n: int, total: int, decimals: int = 1, width: int = 0) -> str:
+    """n of total as a percentage, never "0.0%" for a nonzero n: "<0.1%" instead."""
+    share = 100 * n / total
+    if 0 < share < 0.5 / 10 ** decimals:
+        return f"<{10 ** -decimals:.{decimals}f}%".rjust(width + 1)
+    return f"{share:{width}.{decimals}f}%"
+
+
+def trend_json(rows: list[tuple[str, int, int, int]]) -> str:
+    """Store.trend() rows as JSON: venue, year, matching papers, all papers and share (a fraction, None without
+    papers)."""
+    return json.dumps([{"venue": v, "year": y, "matches": n, "papers": t, "share": round(n / t, 6) if t else None}
+                       for v, y, n, t in rows], indent=2) + "\n"
 
 
 def trend_csv(rows: list[tuple[str, int, int, int]]) -> str:

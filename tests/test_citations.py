@@ -340,3 +340,79 @@ def test_citation_counts(store, monkeypatch):
     again = [ps2 for ps2 in store.search(venues="ICLR") if ps2.id in {p.id for p in some}]
     n = len(calls)
     assert C.citation_counts(store, again) == 3 and len(calls) == n  # cached, misses included
+
+
+# ---------------------------------------------------------------- offline, and stored ids
+
+def test_get_gives_up_at_once_when_openalex_cant_be_reached(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(C.time, "sleep", sleeps.append)
+    calls = []
+
+    def down(url, tries, params):
+        calls.append(url)
+        raise sources.Unreachable("can't reach api.openalex.org (no network?)")
+    monkeypatch.setattr(C, "http_get", down)
+    with pytest.raises(sources.Unreachable, match=r"^can't reach api.openalex.org \(no network\?\)$"):
+        C._get("works/W1")
+    assert len(calls) == 1 and sleeps == []  # not the 2 + 4 + 6 s meant for busy servers
+
+
+def test_citation_counts_survive_no_network(store, monkeypatch, recwarn):
+    calls = []
+
+    def down(path, q):
+        calls.append(q)
+        raise sources.Unreachable("can't reach api.openalex.org (no network?)")
+    monkeypatch.setattr(C, "_get", down)
+    monkeypatch.setattr(C, "WORKERS", 1)
+    ps = store.search(venues="ICLR")
+    assert C.citation_counts(store, ps) == 0  # no exception: the papers are still shown
+    assert all(p.citations is None for p in ps) and len(calls) == 1  # the first failure stops the rest
+    assert [str(w.message) for w in recwarn if w.category is UserWarning] == [f"no citation counts for {len(ps)} of {len(ps)} papers: can't reach "
+                                                 "api.openalex.org (no network?)"]
+    monkeypatch.setattr(C, "_get", lambda path, q: {"results": [
+        {"display_name": "Attention Is All You Need", "cited_by_count": 7, "hint": "Ashish Vaswani"}]})
+    assert C.citation_counts(store, ps) == 1  # nothing was cached while offline: looked up once back online
+
+
+def test_citation_counts_keep_what_arrived(store, monkeypatch, recwarn):
+    def flaky(path, q):
+        if q == "Attention Is All You Need":
+            return {"results": [{"display_name": "Attention Is All You Need", "cited_by_count": 7, "hint": ""}]}
+        raise requests.HTTPError(response=_Resp(500))
+    monkeypatch.setattr(C, "_get", flaky)
+    monkeypatch.setattr(C, "WORKERS", 1)
+    ps = sorted(store.search(venues="ICLR"), key=lambda p: p.title != "Attention Is All You Need")
+    assert C.citation_counts(store, ps) == 1 and ps[0].citations == 7
+    assert str(recwarn.pop(UserWarning).message) == f"no citation counts for {len(ps) - 1} of {len(ps)} papers: HTTP 500"
+
+
+def test_stored_id_is_looked_up_by_its_doi_link_or_title(store, oa):
+    class Fake:
+        def __init__(self, paper):
+            self.paper = paper
+
+        def by_ids(self, ids):
+            return [self.paper] if ids == [self.paper.id] else []
+
+    acl = Paper("EMNLP", 2025, "T", doi="10.18653/v1/2025.emnlp-main.1", url="https://aclanthology.org/2025.emnlp-main.1/",
+                id="EMNLP-2025/2025.emnlp-main.1")
+    old = Paper("ICLR", 2014, "U", url="https://arxiv.org/abs/1312.6114", id="ICLR-2014/1312.6114")
+    pmlr = Paper("ICML", 2023, "Fast Inference from Transformers via Speculative Decoding",
+                 url="https://proceedings.mlr.press/v202/leviathan23a.html", id="ICML-2023/pmlr-v202-leviathan23a")
+    assert C.lookup_text(Fake(acl), acl.id) == "10.18653/v1/2025.emnlp-main.1"
+    assert C.lookup_text(Fake(old), old.id) == "https://arxiv.org/abs/1312.6114"
+    assert C.lookup_text(Fake(pmlr), pmlr.id) == pmlr.title  # a proceedings page OpenAlex can't look up
+    assert C.lookup_text(Fake(pmlr), "TCP/IP Offload Networks") == "TCP/IP Offload Networks"  # not an id
+    # cited-by and references on a stored id: the id itself never reaches OpenAlex.
+    fake = oa(W("W2", "AutoLoRa: An Automated Robust Fine-Tuning Framework", 2024), [])
+    C.cited_by(store, "ICLR-2024/a")
+    C.references(store, "ICLR-2024/a")
+    searched = [c[1]["filter"] for c in fake.calls if c[1].get("filter", "").startswith("title.search:")]
+    assert searched == ["title.search:AutoLoRa An Automated Robust Fine-Tuning Framework"]  # once: cached after
+
+
+def test_acl_dois_from_2026_match_anthology_links():
+    assert C._link("https://doi.org/10.18653/2026.emnlp-main.1") == C._link("https://aclanthology.org/2026.emnlp-main.1/")
+    assert C._link("https://doi.org/10.18653/v1/D17-1001") == "aclanthology.org/d17-1001"

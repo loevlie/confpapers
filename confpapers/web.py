@@ -9,9 +9,15 @@ One page (inline HTML, CSS and JS, no external requests) on top of a small JSON 
   GET  /export        the same parameters plus fmt -> every match as a download, sent as it's made (HTML: at
                       most MAX_HTML papers)
   POST /api/abstracts {"ids": [...]} -> read missing abstracts from the papers' official pages
+  GET  /api/zotero    the Zotero picker: each library's collections, and whether the library can be read
+  POST /api/zotero    {"ids": [...]} or {"search": "<the /api/search query string>"}, "collection", "skip",
+                      "confirm" -> add those papers to Zotero (zotero.save)
+  POST /api/wiki      the same papers, and "wiki": the name of a folder given when the server started
+                      (make_server's wikis) -> add notes for them to that wiki (wiki.build)
 
 Only the abstract fetch writes to the store. SQLite connections can't be shared between the server's
-threads, so each request opens its own.
+threads, so each request opens its own. Zotero and wikis are reached only from this computer's own pages:
+a server listening beyond it (--host 0.0.0.0) refuses those routes unless remote_actions is set.
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ import io
 import ipaddress
 import itertools
 import json
+import os
 import re
 import socket
 import socketserver
@@ -34,10 +41,12 @@ import traceback
 import webbrowser
 from collections import Counter
 from collections.abc import Callable, Iterator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import export
+from . import export, zotero
 from .display import paper_links, safe_url
 from .sources import VENUES, Paper, venue_name
 from .store import SORTS, Store
@@ -48,6 +57,16 @@ _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "R
 EXPORT_CHUNK = 500  # papers formatted at a time by /export
 MAX_HTML = 10_000  # papers in one exported HTML page (about 20 MB, built whole); the largest conference year fits
 _EXT = {fmt: ext for ext, fmt in export.EXTENSIONS.items()}
+# Papers added to Zotero or a wiki in one go before the page has to confirm: the command line's limits for --zotero
+# (without --yes) and for `wiki` (without -n).
+MAX_ZOTERO, MAX_WIKI = 500, 1000
+_POSTS = {"/api/abstracts": ("fetching abstracts", 65536),  # path: (what it does, longest body in bytes)
+          "/api/zotero": ("adding papers to Zotero", 1 << 18), "/api/wiki": ("adding papers to a wiki", 1 << 18)}
+_ACTIONS = ("/api/zotero", "/api/wiki")  # what only this computer's own pages may do (Server.actions)
+ACTIONS_OFF = ("adding to Zotero or a wiki is off while the page is open to your network (--host): anyone there "
+               "could use it")
+SKIP_OFF = ("To leave out papers your library already has, turn on Zotero's local API: Settings → Advanced → "
+            "\"Allow other applications on this computer to communicate with Zotero\".")
 
 
 # ---------------------------------------------------------------- API
@@ -239,7 +258,7 @@ def _joined(text: Callable[[list[Paper]], str], chunks) -> Iterator[str]:
 def _json(chunks) -> Iterator[str]:
     cols, sep = _columns(chunks), "[\n"
     for ps in chunks():  # one array: the items of each chunk's array, without its brackets
-        yield sep + json.dumps([export._row(p, cols) for p in ps], ensure_ascii=False, indent=2)[2:-2]
+        yield sep + json.dumps([export.record(p, cols) for p in ps], ensure_ascii=False, indent=2)[2:-2]
         sep = ",\n"
     yield "[]\n" if sep == "[\n" else "\n]\n"
 
@@ -247,7 +266,7 @@ def _json(chunks) -> Iterator[str]:
 def _jsonl(chunks) -> Iterator[str]:
     cols = _columns(chunks)
     for ps in chunks():
-        yield "".join(json.dumps(export._row(p, cols), ensure_ascii=False) + "\n" for p in ps)
+        yield "".join(json.dumps(export.record(p, cols), ensure_ascii=False) + "\n" for p in ps)
 
 
 def _csv(chunks) -> Iterator[str]:
@@ -280,8 +299,13 @@ def _bibtex(chunks) -> Iterator[str]:
 
 
 def _md(chunks) -> Iterator[str]:
-    number = itertools.count(1)  # one numbered list across chunks
-    return _joined(lambda ps: "\n".join(f"{next(number)}{export.as_md([p])[1:]}" for p in ps), chunks)
+    done = 0  # one numbering across chunks
+
+    def text(ps: list[Paper]) -> str:
+        nonlocal done
+        done += len(ps)
+        return export.as_md(ps, start=done - len(ps) + 1)
+    return _joined(text, chunks)
 
 
 def _whole(fmt: str):
@@ -309,6 +333,136 @@ def api_abstracts(store: Store, body: dict) -> dict:
     return {"filled": filled, "missing": missing, "papers": [item(p) for p in papers]}
 
 
+# ---------------------------------------------------------------- adding papers to Zotero or a wiki
+
+def _described(qs: dict, f: dict, seed: str) -> str | None:
+    """A search as the command line would write it, for the wiki's log: diffusion -v ICLR NeurIPS -y 2024."""
+    if seed:
+        return f"similar to {seed}"
+    quote = lambda s: f'"{s}"' if " " in s else s
+    words = [f["query"]] if f["query"] else []
+    for flag, value in (("-a", quote(f["author"])), ("-v", " ".join(f["venues"])), ("-y", _one(qs, "y")),
+                        ("-t", " ".join(map(quote, f["track"])))):
+        if value:
+            words.append(f"{flag} {value}")
+    return " ".join(words + (["--title"] if f["title_only"] else [])) or None
+
+
+def _chosen(store: Store, body, cap: int, where: str) -> tuple[list[Paper], str | None]:
+    """The papers an action is for, and the search they came from (None for papers picked one by one).
+    body["ids"]: the papers the user ticked; body["search"]: every match of a search, as /api/search's query string.
+    More than cap papers need body["confirm"], as --zotero needs --yes on the command line."""
+    ids, search = (body.get("ids"), body.get("search")) if isinstance(body, dict) else (None, None)
+    if isinstance(ids, list) and all(isinstance(i, str) for i in ids) and search is None:
+        ids, query, found = list(dict.fromkeys(ids)), None, None
+        n = len(ids)
+    elif isinstance(search, str) and len(search) <= 2000 and ids is None:
+        qs = parse_qs(search)
+        f, seed = filters(qs), _one(qs, "similar")
+        found, query = (_similar(store, f, seed) if seed else None), _described(qs, f, seed)
+        n = len(found) if seed else store.count(**f)
+    else:
+        raise ValueError('send {"ids": ["paper id", ...]} or {"search": "q=...&v=..."}')
+    if n > cap and body.get("confirm") is not True:
+        raise ValueError(f"that would add {n:,} papers {where}; more than {cap:,} need confirming")
+    papers = store.by_ids(ids) if ids is not None else found if found is not None else \
+        store.search(**f, **_sort(qs))
+    if not papers:
+        raise ValueError("no papers to add")
+    return papers, query
+
+
+def zotero_targets() -> dict:
+    """What the page's Zotero picker shows, read when it opens (only reads, as zotero.status does).
+    default: the collection the Zotero app saves to unless told otherwise (None through zotero.org);
+    libraries: [library, [[path for zotero.save, label within the library, name on its own], ...]];
+    skip: why papers the library has can't be left out, or "" if they can (zotero.missing works).
+    Raises zotero.ZoteroError when Zotero can't be reached."""
+    if key := os.environ.get("ZOTERO_API_KEY", ""):  # zotero.save goes to zotero.org, and finds collections there
+        api = zotero._API(zotero.WEB, key)
+        data = {c["key"]: c["data"] for c in api.pages(zotero._library(api, None) + "/collections")}
+
+        def parts(k: str) -> list[str]:
+            out = []
+            while k in data and len(out) <= len(data):  # (a parent loop can't run forever)
+                out.insert(0, data[k]["name"])
+                k = data[k].get("parentCollection") or ""
+            return out
+        paths = sorted((parts(k) for k in data), key=lambda ps: [p.casefold() for p in ps])
+        cols = [["", "Top level", "your zotero.org library"]] + [["/".join(ps), " / ".join(ps), " / ".join(ps)]
+                                                                 for ps in paths]
+        return {"default": None, "libraries": [["zotero.org", cols]], "skip": ""}
+    s = zotero._local()
+    zotero._ping(s)
+    r = zotero._call(s, "POST", "/connector/getSelectedCollection", json={})
+    if r.status_code != 200:
+        raise zotero.ZoteroError(f"Zotero didn't list its collections (HTTP {r.status_code})")
+    sel, libraries, stack = r.json(), [], []
+    for t in sel.get("targets") or []:  # depth first, with levels, as zotero._paths reads them
+        level = int(t.get("level") or 0)
+        stack[level:] = [str(t.get("name", ""))]
+        if level == 0:
+            libraries.append([stack[0], []])
+        if libraries:
+            below = " / ".join(stack[1:])
+            name = below if below and len(libraries) == 1 else " / ".join(stack)  # the first is the user's own
+            libraries[-1][1].append(["/".join(stack), below or "Top level", name])
+    local = zotero._call(s, "GET", "/api/", headers={"Zotero-API-Version": "3"})
+    skip = "" if local.ok else SKIP_OFF if local.status_code == 403 else \
+        "Leaving out papers your library already has needs Zotero 7 or later."
+    return {"default": str(sel.get("name") or sel.get("libraryName") or ""), "libraries": libraries, "skip": skip}
+
+
+def api_zotero(store: Store, body) -> dict:
+    """Add papers to Zotero (zotero.save): to body["collection"], a path as zotero_targets lists them, or "" for
+    the collection selected in the app. body["skip"] leaves out papers the library already has (zotero.missing)."""
+    papers, _ = _chosen(store, body, MAX_ZOTERO, "to Zotero")
+    collection = body.get("collection") or None
+    if collection is not None and not (isinstance(collection, str) and len(collection) <= 1000):
+        raise ValueError("collection must be a collection's path, as GET /api/zotero lists them")
+    n = len(papers)
+    if body.get("skip") is True:
+        papers = zotero.missing(papers)
+    saved = zotero.save(papers, collection)
+    return {"added": saved.count, "skipped": n - len(papers), "where": saved.where,
+            "failed": [[p.title, why] for p, why in saved.failed]}
+
+
+def api_wiki(store: Store, body, wikis: dict[str, Path]) -> dict:
+    """Add papers to one of the wikis given when the server started (wiki.build). body["wiki"] is its label, as
+    /api/meta lists them: the browser never names a folder."""
+    name = body.get("wiki") if isinstance(body, dict) else None
+    if not isinstance(name, str) or name not in wikis:
+        raise ValueError("no such wiki: the page adds only to the folders given with confpapers serve --wiki DIR")
+    papers, query = _chosen(store, body, MAX_WIKI, f"to {name}")
+    from . import wiki
+    try:
+        report = wiki.build(store, wikis[name], papers, query=query)
+    except OSError as e:
+        raise ValueError(f"can't write to {wikis[name]}: {e.strerror or e}") from None
+    return {"wiki": name, "added": len(report.added), "already": len(papers) - len(report.added) - len(report.skipped),
+            "papers": report.papers, "seconds": round(report.seconds, 1)}
+
+
+def wiki_labels(folders) -> dict[str, Path]:
+    """Label -> folder for each wiki the page may add to: the folder's last two path parts ("Research/confpapers"),
+    with (2), (3) added if two are alike. A folder that doesn't exist yet is fine: the first add creates it."""
+    out: dict[str, Path] = {}
+    for d in folders or ():
+        path = Path(d).expanduser().resolve()
+        if path in out.values():
+            continue
+        if path.exists() and not path.is_dir():
+            raise NotADirectoryError(errno.ENOTDIR, f"{path} is a file, not a folder for a wiki")
+        label = "/".join(p for p in path.parts[-2:] if p != path.anchor) or str(path)
+        name, n = label, 1
+        while name in out:
+            n += 1
+            name = f"{label} ({n})"
+        out[name] = path
+    return out
+
+
 # ---------------------------------------------------------------- server
 
 class Handler(BaseHTTPRequestHandler):
@@ -324,29 +478,39 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PAGE, {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": CSP})
         if url.path == "/favicon.ico":
             return self._send(204)
-        route = {"/api/meta": api_meta, "/api/search": api_search, "/export": api_export}.get(url.path)
+        meta = lambda store, qs: api_meta(store, qs) | self.server.meta()
+        route = {"/api/meta": meta, "/api/search": api_search, "/export": api_export,
+                 "/api/zotero": lambda store, qs: zotero_targets()}.get(url.path)
         if not route:
             return self._error(404, "not found")
+        if url.path in _ACTIONS and not self.server.actions:  # (collection names are the user's business too)
+            return self._error(403, ACTIONS_OFF)
         self._run(route, parse_qs(url.query))
 
     def do_POST(self) -> None:
         if not self._trusted():
             return self._error(403, "forbidden")
-        if urlsplit(self.path).path != "/api/abstracts":
+        path = urlsplit(self.path).path
+        if path not in _POSTS:
             return self._error(404, "not found")
+        if path in _ACTIONS and not self.server.actions:
+            return self._error(403, ACTIONS_OFF)
+        doing, most = _POSTS[path]
         size = self.headers.get("Content-Length", "0")
-        if not (size.isascii() and size.isdigit()) or int(size) > 65536:
+        if not (size.isascii() and size.isdigit()) or int(size) > most:
             return self._error(413 if size.isascii() and size.isdigit() else 400, "bad Content-Length")
         try:
             body = json.loads(self.rfile.read(int(size)) or b"{}")
         except ValueError:
             return self._error(400, "body must be JSON")
-        if not self.server.fetching.acquire(blocking=False):
-            return self._error(409, "already fetching abstracts; wait for that to finish")
+        lock = self.server.locks[path]
+        if not lock.acquire(blocking=False):  # one at a time of each kind, even from two tabs
+            return self._error(409, f"already {doing}; wait for that to finish")
         try:
-            self._run(api_abstracts, body)
+            self._run({"/api/abstracts": api_abstracts, "/api/zotero": api_zotero,
+                       "/api/wiki": partial(api_wiki, wikis=self.server.wikis)}[path], body)
         finally:
-            self.server.fetching.release()
+            lock.release()
 
     def _trusted(self) -> bool:
         """Refuse other websites: a foreign Host (DNS rebinding) and requests made from another site's page."""
@@ -384,6 +548,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = itertools.chain([next(pieces, "")], pieces)
             except ValueError as e:
                 return self._error(400, str(e))
+            except zotero.ZoteroError as e:  # Zotero isn't running, its local API is off, ...: what to do
+                return self._error(502, str(e))
             except sqlite3.OperationalError as e:
                 traceback.print_exc()
                 return self._error(400 if "fts5" in str(e) else 500, f"database error: {e}")
@@ -445,13 +611,26 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
     request_queue_size = 64  # the default of 5 resets connections when a page fires several requests at once
 
-    def __init__(self, host: str, port: int, db_path):
+    def __init__(self, host: str, port: int, db_path, wikis: dict[str, Path] | None = None,
+                 remote_actions: bool = False):
         if ":" in host:
             self.address_family = socket.AF_INET6
         super().__init__((host, port), Handler)
         self.db_path = db_path
-        self.fetching = threading.Lock()
+        self.wikis, self.remote_actions = wikis or {}, remote_actions
+        self.locks = {path: threading.Lock() for path in _POSTS}
+        self.fetching = self.locks["/api/abstracts"]
         self.loopback = ipaddress.ip_address(self.server_address[0]).is_loopback
+
+    @property
+    def actions(self) -> bool:
+        """May the page add papers to Zotero and wikis? Only from this computer, unless remote_actions says so."""
+        return self.loopback or self.remote_actions
+
+    def meta(self) -> dict:
+        """What the page needs to know about this server, for /api/meta."""
+        return {"actions": self.actions, "wikis": [[name, str(path)] for name, path in self.wikis.items()],
+                "max_zotero": MAX_ZOTERO, "max_wiki": MAX_WIKI}
 
     def host_ok(self, name: str) -> bool:
         """Is this a name the server can rightly be reached by? Any other name means DNS rebinding."""
@@ -473,14 +652,19 @@ class Server(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None) -> Server:
-    """Bind the server without starting it (port=0 picks a free port). Only store's path is used."""
+def make_server(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None, *, wikis=(),
+                remote_actions: bool = False) -> Server:
+    """Bind the server without starting it (port=0 picks a free port). Only store's path is used.
+    wikis: folders the page may add papers to (wiki.build), listed by label (wiki_labels); none, and it can't.
+    remote_actions: let pages from other computers add to Zotero and the wikis when host isn't this computer's
+    (off: with --host 0.0.0.0, anyone on the network could otherwise)."""
+    labels = wiki_labels(wikis)  # (a file where a folder should be: NotADirectoryError, an OSError)
     if store is None:
         store = Store()
         store.db.close()
     path = store.path
     try:
-        return Server(host, port, path)
+        return Server(host, port, path, labels, remote_actions)
     except OSError as e:
         # Windows says 10048 (in use) or 10013 (another program holds the port exclusively)
         if e.errno == errno.EADDRINUSE or getattr(e, "winerror", None) in (10048, 10013):
@@ -497,14 +681,21 @@ def _warm_up(path) -> None:
         store.db.close()
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None, open_browser: bool = True) -> None:
-    """Serve the paper store as a web page at http://host:port/ until Ctrl-C."""
-    httpd = make_server(host, port, store)
+def serve(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None, open_browser: bool = True, *,
+          wikis=(), remote_actions: bool = False) -> None:
+    """Serve the paper store as a web page at http://host:port/ until Ctrl-C. wikis and remote_actions: as in
+    make_server."""
+    httpd = make_server(host, port, store, wikis=wikis, remote_actions=remote_actions)
     url = f"http://{f'[{host}]' if ':' in host else host or '127.0.0.1'}:{httpd.server_port}/"
     if not httpd.loopback:
+        can = ("add papers to your Zotero and wikis, and " if httpd.actions else "") + \
+            "press its Fetch abstracts button"
         print(f"warning: listening on {host or 'every address'}: anyone on your network can open this page and "
-              "press its Fetch abstracts button, which sends requests from this computer; host 127.0.0.1 (the "
-              "default) keeps it to this computer", file=sys.stderr, flush=True)
+              f"{can}, which sends requests from this computer; host 127.0.0.1 (the default) keeps it to this "
+              "computer" + ("" if httpd.actions else ", where the page can also add papers to Zotero and wikis"),
+              file=sys.stderr, flush=True)
+    if httpd.wikis:
+        print("Adding to wikis in " + ", ".join(map(str, httpd.wikis.values())), file=sys.stderr, flush=True)
     print(f"Browsing {httpd.db_path} at {url}  (Ctrl-C to stop)", file=sys.stderr, flush=True)
     threading.Thread(target=_warm_up, args=(httpd.db_path,), daemon=True).start()
     if open_browser:
@@ -579,6 +770,24 @@ main { grid-area: main; min-width: 0; padding: 0 24px 40px; max-width: 960px; }
 #exports a:hover, .links a:hover { text-decoration: underline; }
 #fetch { margin: 0; padding: 2px 10px; color: var(--fg); }
 #fetch:disabled { opacity: .6; cursor: progress; }
+#adds .link { margin-left: 6px; }
+#adds .link:hover, #act .link:hover { text-decoration: underline; }
+#adds .link[aria-expanded=true] { text-decoration: underline; text-underline-offset: 3px; }
+.pick { margin: 0; accent-color: var(--accent); cursor: pointer; }
+#act { margin: 12px 0 0; padding: 10px 14px 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--soft); font-size: 13px; }
+#act .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+#act > * + * { margin-top: 8px; }
+#act .tools { margin-left: auto; display: flex; gap: 14px; color: var(--muted); }
+#act select { font: inherit; max-width: 100%; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); }
+#act label { display: flex; gap: 6px; align-items: center; width: fit-content; }
+#go { margin: 0; padding: 3px 12px; background: var(--accent); border-color: var(--accent); color: var(--bg); }
+#go:disabled { opacity: .5; cursor: default; }
+#actmsg:empty, #acthint:empty { display: none; }
+#actmsg ul { margin: 4px 0 0; padding-left: 18px; }
+#acthint { margin-bottom: 0; color: var(--muted); }
+#act code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 #note { font-size: 13px; color: var(--muted); margin: 10px 0 0; }
 #seed { font-size: 14px; margin: 12px 0 0; padding: 8px 12px; background: var(--sel); border-radius: 6px; }
 #sort { font: inherit; font-size: 13px; padding: 2px 6px; border: 1px solid var(--line);
@@ -625,7 +834,8 @@ const PAGE = 50, SHORT = {"EMNLP-Findings": "Findings"}, AUTHORS_SHOWN = 12;
 const LABEL = {bibtex: "BibTeX", ris: "RIS", csv: "CSV", json: "JSON", jsonl: "JSONL", md: "Markdown", html: "HTML",
                text: "Text"};
 const SORT_LABEL = {relevance: "Best match", year: "Newest first", oldest: "Oldest first", title: "Title A-Z"};
-let meta = {venues: [], formats: [], sorts: [], total: 0}, venues = new Set(), papers = [], total = 0, sel = -1;
+let meta = {venues: [], formats: [], sorts: [], total: 0, actions: false, wikis: []};
+let venues = new Set(), papers = [], total = 0, sel = -1;
 let like = "";  // id of the paper whose similar papers are shown, if any
 let lastQs = "", seq = 0, ctrl = null, loading = false, ready = false, typed = false, timer = 0, ms = 0;
 let counts = [], share = false;
@@ -714,6 +924,7 @@ async function run(history_ = "replace", place = null, fromTyping = false) {
   list.replaceChildren(...papers.map(card));
   if (!papers.length) list.append(emptyMessage());
   counts = r.counts; drawGrid(); drawStatus(); drawNote(r.missing); drawFetch(); drawSeed(r.seed); drawExports();
+  drawAdds();
   window.scrollTo(0, place ? place.y || 0 : 0);
   if (place && place.sel >= 0) select(place.sel, false, true);
 }
@@ -731,7 +942,7 @@ async function more() {
   if (r.error) return setStatus(r.error, true);
   papers.push(...r.papers);
   list.append(...r.papers.map(card));
-  drawStatus(); drawFetch();
+  drawStatus(); drawFetch(); drawAdds();
 }
 
 // Live search while typing: the first search after anything else gets its own history entry, the rest update it.
@@ -810,6 +1021,13 @@ function card(p) {
   li.dataset.id = p.id;
   li.paper = p;
   const top = el("div", "meta");
+  if (meta.actions) {  // ticked papers can be added to Zotero or a wiki
+    const box = el("input", "pick");
+    box.type = "checkbox"; box.checked = picked.has(p.id); box.dataset.act = "pick";
+    box.title = "Pick this paper to add it to Zotero or a wiki (x)";
+    box.setAttribute("aria-label", "Pick this paper");
+    top.append(box);
+  }
   top.append(el("span", "venue", `${p.venue} ${p.year}`));
   if (["oral", "spotlight"].includes(p.presentation)) top.append(el("span", "badge", p.presentation));
   if (p.track && !["main", "findings"].includes(p.track)) top.append(el("span", "", p.track));
@@ -959,6 +1177,144 @@ async function fetchAbstracts() {
                                 (r.missing ? `, ${num(r.missing)} not available from the official pages` : ""));
 }
 
+// ---- adding papers to Zotero or a wiki: the papers ticked (kept across searches), or every match of the search
+
+const picked = new Set(), dests = {};  // ids of the ticked papers; the destination last chosen in each panel
+let panel = "", want = "", armed = "", busy = false, zot = null, zseq = 0;  // zot: what /api/zotero said
+
+function pick(li, on) {
+  if (on) picked.add(li.dataset.id); else picked.delete(li.dataset.id);
+  const box = li.querySelector(".pick");
+  if (box) box.checked = on;
+}
+
+const chosen = () => $("which").value === "picked" ? picked.size : ready ? total : 0;
+const cap = () => panel === "zotero" ? meta.max_zotero : meta.max_wiki;
+const stake = () => `${$("which").value} ${chosen()} ${lastQs}`;  // what a confirmation to add many papers was for
+
+function drawAdds() {
+  $("adds").hidden = !meta.actions;
+  $("towiki").hidden = !meta.wikis.length;
+  $("addlabel").textContent = picked.size ? `Add ${num(picked.size)} picked to:` : "Add to:";
+  for (const b of $("adds").querySelectorAll("button")) b.setAttribute("aria-expanded", b.dataset.to === panel);
+  if (!panel) return;
+  const which = $("which"), all = !ready ? "all matches" : total === 1 ? "the 1 match" : `all ${num(total)} matches`;
+  which.replaceChildren(...(picked.size ? [new Option(`the ${plural(picked.size, "picked paper")}`, "picked")] : []),
+                        new Option(all, "all"));
+  which.value = picked.size && want !== "all" ? "picked" : "all";
+  const shown = list.querySelectorAll(".paper").length, tools = $("act").querySelector(".tools");
+  tools.children[0].textContent = `Pick the ${num(shown)} shown`;
+  tools.children[0].hidden = !shown;
+  tools.children[1].hidden = !picked.size;
+  if (armed && armed !== stake()) { armed = ""; say(""); }  // the papers have changed since
+  drawGo();
+}
+
+function drawGo() {
+  const go = $("go"), n = chosen();
+  go.disabled = busy || !n || (panel === "zotero" && !zot);
+  go.textContent = busy ? "Adding…" : armed ? `Yes, add all ${num(n)}` : `Add ${plural(n, "paper")}`;
+}
+
+function say(text, bad = false, retry = false) {
+  const m = $("actmsg");
+  m.className = bad ? "bad" : "";
+  m.replaceChildren(text);
+  if (retry) m.append(" ", button("link", "Try again", "retry"));
+}
+
+function openPanel(to) {
+  if (busy) return;  // an add can't be stopped: its panel stays to say how it went
+  if (panel === to) return closePanel();
+  panel = to; want = ""; armed = "";
+  $("act").hidden = false;
+  $("acttitle").textContent = to === "zotero" ? "Add to Zotero" : "Add to a wiki";
+  say("");
+  $("acthint").replaceChildren(...(to === "zotero" && !meta.wikis.length ? ["To add papers to a research wiki of "
+    + "notes too, start the page with ", el("code", "", "confpapers serve --wiki DIR"), "."] : []));
+  if (to === "zotero") loadZotero();
+  else {
+    const dest = $("dest");
+    dest.replaceChildren(...meta.wikis.map(([name, path]) => {
+      const o = new Option(name, name); o.title = path; return o;  // the label goes back, never the folder
+    }));
+    dest.disabled = false;
+    if (meta.wikis.some(w => w[0] === dests.wiki)) dest.value = dests.wiki;
+    dest.title = dest.selectedOptions[0] ? dest.selectedOptions[0].title : "";
+    $("skiprow").hidden = true;
+  }
+  drawAdds();
+}
+
+function closePanel() {
+  if (busy) return;
+  panel = ""; zseq++;
+  $("act").hidden = true;
+  drawAdds();
+}
+
+// Zotero's collections are read each time the panel opens, so new ones show up.
+async function loadZotero() {
+  const dest = $("dest"), skip = $("skip"), my = ++zseq;
+  zot = null;
+  $("skiprow").hidden = true;  // until Zotero says whether the library can be read
+  dest.replaceChildren(new Option("Reading your Zotero collections…", ""));
+  dest.disabled = skip.disabled = true;
+  dest.title = "";
+  say(""); drawGo();
+  const r = await get("/api/zotero");
+  if (my !== zseq) return;
+  if (!r || r.error) {
+    dest.replaceChildren(new Option("Zotero can't be reached", ""));
+    return say(r ? r.error : "Stopped", true, true);
+  }
+  zot = r;
+  const option = ([value, label, name]) => { const o = new Option(label, value); o.dataset.name = name; return o; };
+  dest.replaceChildren(...(r.default != null ? [option(["", `Selected in Zotero: ${r.default}`, r.default])] : []),
+    ...r.libraries.map(([lib, cols]) => {
+      const g = el("optgroup"); g.label = lib; g.append(...cols.map(option)); return g;
+    }));
+  if ([...dest.options].some(o => o.value === dests.zotero)) dest.value = dests.zotero;
+  dest.disabled = false;
+  skip.disabled = !!r.skip; skip.checked = !r.skip;
+  $("skiprow").hidden = false;
+  if (r.skip) $("acthint").prepend(r.skip, " ");
+  drawGo();
+}
+
+async function add() {
+  const to = panel, n = chosen();
+  if (n > cap() && armed !== stake()) {  // as the command line's --zotero needs --yes past 500
+    armed = stake(); drawGo();
+    return say(`That's ${plural(n, "paper")}, more than ${num(cap())} at once. Add them all?`);
+  }
+  const opt = $("dest").selectedOptions[0];
+  const body = $("which").value === "picked" ? {ids: [...picked]} : {search: lastQs};
+  if (armed) body.confirm = true;
+  if (to === "zotero") Object.assign(body, {collection: opt.value, skip: !$("skip").disabled && $("skip").checked});
+  else body.wiki = opt.value;
+  busy = true; armed = ""; drawGo();
+  say(to === "zotero" ? `Adding ${plural(n, "paper")} to Zotero…` : `Writing notes for ${plural(n, "paper")}…`);
+  const r = await get(`/api/${to}`, {method: "POST", headers: {"Content-Type": "application/json"},
+                                     body: JSON.stringify(body)});
+  busy = false; drawGo();
+  if (!r || r.error) return say(r ? r.error : "Stopped", true);
+  if (to === "wiki") return say((r.added ? `Added ${plural(r.added, "note")} to ${r.wiki}` +
+    (r.already ? `, ${num(r.already)} already there` : "")
+    : `${r.already === 1 ? "The paper is" : `All ${num(r.already)} papers are`} already in ${r.wiki}`)
+    + ` · ${plural(r.papers, "paper")} in the wiki now.`);
+  say(r.added ? `Added ${plural(r.added, "paper")} to ${opt.dataset.name}.` : "Nothing added.");
+  const m = $("actmsg");
+  if (r.skipped) m.append(` Left out ${num(r.skipped)} already in your library.`);
+  if (r.failed.length) {
+    m.className = "bad";
+    const ul = el("ul");
+    for (const [title, why] of r.failed.slice(0, 10)) ul.append(el("li", "", `Not added: ${title} (${why})`));
+    if (r.failed.length > 10) ul.append(el("li", "", `and ${num(r.failed.length - 10)} more`));
+    m.append(ul);
+  }
+}
+
 list.addEventListener("click", e => {
   const li = e.target.closest(".paper"), act = e.target.closest("[data-act]");
   if (!li) return;
@@ -969,6 +1325,7 @@ list.addEventListener("click", e => {
   else if (kind === "bib") copyBib(li);
   else if (kind === "allauthors") { li.querySelector(".rest").hidden = false; act.remove(); }
   else if (kind === "similar") showSimilar(li);
+  else if (kind === "pick") { pick(li, act.checked); drawAdds(); }
   else if (kind === "author" && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
     e.preventDefault();
     fill(new URLSearchParams({a: act.textContent}));
@@ -1004,11 +1361,26 @@ $("clear").addEventListener("click", () => { venues.clear(); y.value = a.value =
 $("fetch").addEventListener("click", fetchAbstracts);
 $("seed").addEventListener("click", e => { if (e.target.dataset.act === "unlike") { like = ""; run("push"); } });
 $("more").addEventListener("click", more);
+$("adds").addEventListener("click", e => { const b = e.target.closest("button"); if (b) openPanel(b.dataset.to); });
+$("act").addEventListener("click", e => {
+  const act = e.target.closest("[data-act]")?.dataset.act;
+  if (act === "close") closePanel();
+  else if (act === "pickall") { for (const li of list.querySelectorAll(".paper")) pick(li, true); drawAdds(); }
+  else if (act === "clear") { picked.clear(); for (const b of list.querySelectorAll(".pick")) b.checked = false; drawAdds(); }
+  else if (act === "retry") loadZotero();
+});
+$("which").addEventListener("change", () => { want = $("which").value; drawAdds(); });
+$("dest").addEventListener("change", () => {
+  dests[panel] = $("dest").value;
+  $("dest").title = $("dest").selectedOptions[0].title;
+  drawAdds();
+});
+$("go").addEventListener("click", add);
 window.addEventListener("popstate", e => { fill(new URLSearchParams(location.search)); run("none", e.state); });
 new IntersectionObserver(es => { if (es[0].isIntersecting && papers.length) more(); }, {rootMargin: "800px"}).observe($("sentinel"));
 
 document.addEventListener("keydown", e => {
-  const typing = e.target.matches("input, select, textarea");
+  const typing = e.target.matches("input:not([type=checkbox]), select, textarea");  // (j still moves after a tick)
   if (e.key === "Escape" && typing) { e.preventDefault(); return e.target.blur(); }  // Esc would clear a search box
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   const li = list.querySelectorAll(".paper")[sel], p = li && li.paper;
@@ -1019,6 +1391,7 @@ document.addEventListener("keydown", e => {
     o: () => li && toggle(li),
     p: () => p && open(p.pdf || p.url), u: () => p && open(p.url), b: () => li && copyBib(li),
     s: () => li && showSimilar(li),
+    x: () => { if (li && meta.actions) { pick(li, !picked.has(li.dataset.id)); drawAdds(); } },
     Escape: () => { if (li) li.classList.remove("sel"); sel = -1; },
   };
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
@@ -1034,6 +1407,8 @@ document.addEventListener("keydown", e => {
   if (years.length) y.placeholder = `${Math.min(...years)}-${Math.max(...years)}, or 2019,2023`;
   $("store").textContent = `${plural(meta.total, "paper")} stored`;
   $("store").title = meta.path;
+  $("pickkey").hidden = !meta.actions;
+  drawAdds();
   fill(new URLSearchParams(location.search));
   if (!location.search) q.focus();  // a bookmarked search opens ready for j/k instead
   run("replace");
@@ -1072,7 +1447,8 @@ _HTML = """<!doctype html>
   <div id="grid"></div>
   <div class="keys"><kbd>/</kbd> search &nbsp;<kbd>j</kbd> <kbd>k</kbd> move &nbsp;<kbd>o</kbd> abstract<br>
     <kbd>p</kbd> PDF &nbsp;<kbd>u</kbd> paper page &nbsp;<kbd>b</kbd> copy BibTeX<br>
-    <kbd>s</kbd> similar papers &nbsp;<kbd>esc</kbd> leave a box</div>
+    <kbd>s</kbd> similar papers &nbsp;<span id="pickkey" hidden><kbd>x</kbd> pick</span><br>
+    <kbd>esc</kbd> leave a box</div>
 </aside>
 </form>
 <main>
@@ -1080,8 +1456,21 @@ _HTML = """<!doctype html>
     <span id="status" role="status">Loading…</span>
     <select id="sort" aria-label="Sort"></select>
     <span id="exports"></span>
+    <span id="adds" hidden><span id="addlabel">Add to:</span><button type="button" class="link" data-to="zotero"
+      aria-controls="act">Zotero</button><button type="button" class="link" data-to="wiki" id="towiki"
+      aria-controls="act">Wiki</button></span>
     <button type="button" id="fetch" class="plain" hidden></button>
   </div>
+  <section id="act" hidden aria-labelledby="acttitle">
+    <div class="row"><b id="acttitle"></b><span class="tools"><button type="button" class="link" data-act="pickall">
+      </button><button type="button" class="link" data-act="clear">Clear picks</button><button type="button"
+      class="link" data-act="close">Close</button></span></div>
+    <div class="row"><select id="which" aria-label="Papers to add"></select> to <select id="dest"
+      aria-label="Where to add them"></select><button type="button" id="go" class="plain"></button></div>
+    <div id="actmsg" role="status"></div>
+    <label id="skiprow"><input id="skip" type="checkbox"> Leave out papers already in my library</label>
+    <p id="acthint"></p>
+  </section>
   <p id="seed" hidden></p>
   <p id="note" hidden></p>
   <ol id="results"></ol>

@@ -428,21 +428,67 @@ def test_bibtex_unchanged_by_the_split():
     assert "javascript" not in export.as_bibtex([xss_paper()]) + export.as_ris([xss_paper()])
 
 
+def test_bib_keys_skip_filler_words():
+    key = lambda title, authors=("Binchi Zhang",): export.bib_key(make(title=title, authors=list(authors)))
+    assert key("Towards Certified Unlearning for Deep Neural Networks") == "zhang2024certified"
+    assert key("On the Difficulty of Training") == "zhang2024difficulty" and key("A Simple Framework") == "zhang2024simple"
+    assert key("With Limited Data: Learning") == "zhang2024limited" and key("Attention Is All You Need") == "zhang2024attention"
+    assert key("X & Y") == "zhang2024paper" and key("Diffusion", ["Bo Wu Jr."]) == "wu2024diffusion"
+    assert export.bib_key(make(title="Certified Unlearning for Deep Networks"), 2) == "lee2024certifiedunlearning"
+
+
+def test_bib_key_is_the_same_in_every_export():
+    """The user's case: alone, "Towards Certified Unlearning ..." was zhang2024towards; among other Zhang 2024
+    "Towards ..." papers it became zhang2024towardsf. A key must not depend on what else is exported."""
+    me = make(title="Towards Certified Unlearning for Deep Neural Networks", authors=["Binchi Zhang"], id="icml/me")
+    others = [make(title=f"Towards {w} Learning", authors=["Wei Zhang"], id=f"icml/{w}")
+              for w in ("Robust", "Fair", "Efficient", "Private", "Stable")]
+    assert export._bib_keys([me]) == ["zhang2024certified"]
+    assert export._bib_keys(others + [me])[-1] == "zhang2024certified"
+    # Papers that do share a key each add their own next word, so a third or fourth one changes nothing
+    a = make(title="Certified Unlearning for Deep Networks", authors=["Bo Zhang"], id="z/9")
+    b = make(title="Certified Robustness of Transformers", authors=["Al Zhang"], id="z/1")
+    c = make(title="Certified Training at Scale", authors=["Cy Zhang"], id="z/0")
+    assert export._bib_keys([a, b]) == ["zhang2024certifiedunlearning", "zhang2024certifiedrobustness"]
+    assert export._bib_keys([c, b, a] + others) [:3] == ["zhang2024certifiedtraining", "zhang2024certifiedrobustness",
+                                                         "zhang2024certifiedunlearning"]
+
+
+def test_bib_keys_are_unique_and_independent_of_order():
+    import random
+    words = ["Learning", "Learning Fast", "Learning Fast Models", "Learning Fast Models Today", "Learningfast Models",
+             "Deep", "Deep Nets", "X"]
+    ps = [make(title=t, authors=[a], year=y, id=f"{i}") for i, (t, a, y) in enumerate(
+        (t, a, y) for t in words for a in ("Ann Lee", "Bo Lee") for y in (2023, 2024) for _ in range(2))]
+    keys = export._bib_keys(ps)
+    assert len(set(keys)) == len(ps)
+    mine = dict(zip(map(id, ps), keys))
+    for seed in range(5):
+        shuffled = ps[:]
+        random.Random(seed).shuffle(shuffled)
+        assert dict(zip(map(id, shuffled), export._bib_keys(shuffled))) == mine
+    assert max(map(len, keys)) <= len("lee2024learningfastmodels") + 1  # at most three title words, then b, c ...
+    bib = export.as_bibtex(ps)
+    assert bib.count("@inproceedings{") == len(ps) and export.as_ris(ps).count("ER  - ") == len(ps)
+
+
 # ---------------------------------------------------------------- Markdown
 
 def test_markdown():
     p = make(title="A [bracketed] *title*", url="https://x.org/a_(b)", presentation="spotlight", citations=3,
-             abstract="Uses <script>x</script> & tricks. Code: https://github.com/ann/dmb.")
+             abstract="Uses <script>x</script> & tricks with $x_i < y$. Code: https://github.com/ann/dmb.")
     md = export.as_md([p, xss_paper()])
-    first = md.split("\n\n2. ")[0]
-    assert first.startswith("1. **[A \\[bracketed\\] \\*title\\*](https://x.org/a_%28b%29)** \\\n")
-    assert "   ICLR 2024 · spotlight · 3 citations · Ann Lee, Bo Wu \\\n" in first
-    assert "[PDF](https://proceedings.iclr.cc/x.pdf) · [Code](https://github.com/ann/dmb) · [Google Scholar](" in first
-    assert "<details><summary>Abstract</summary>" in first and "Uses &lt;script&gt;x&lt;/script&gt; &amp; tricks." in first
-    second = md.split("\n\n2. ")[1]
-    assert second.startswith("**\\<script\\>alert(1)\\</script\\> & \"quotes\" Diffusion** \\")  # no link: unsafe URL
-    assert "javascript:" not in md and not re.search(r"(?<!\\)<(img|b>|script)", md)  # \< is a literal <
-    assert "<details>" not in export.as_md([p], abstracts=False)
+    first, second = md.split("\n## 2. ")
+    assert first.startswith("## 1. [A \\[bracketed\\] \\*title\\*](https://x.org/a_%28b%29)\n\n")
+    assert "\n\nICLR 2024 · spotlight · 3 citations · Ann Lee, Bo Wu\n\n" in first
+    assert "\n[PDF](https://proceedings.iclr.cc/x.pdf) · [Code](https://github.com/ann/dmb) · [Google Scholar](" in first
+    # the abstract is a quote: no HTML gets through, math stays as written, no "Abstract" label or <details>
+    assert "\n> Uses &lt;script>x&lt;/script> & tricks with $x_i < y$." in first
+    assert "<details>" not in md and "Abstract" not in md and " \\\n" not in md
+    assert second.startswith("\\<script\\>alert(1)\\</script\\> & \"quotes\" Diffusion\n")  # no link: unsafe URL
+    assert "javascript:" not in md and not re.search(r"(?<![\\&])<(img|b>|script)", md)
+    assert "\n> " not in export.as_md([p], abstracts=False)
+    assert export.as_md([p, p], start=7).count("\n## 8. ") == 1 and export.as_md([p], start=7).startswith("## 7. ")
     many = export.as_md([make(authors=many_authors(14), abstract="")])
     assert "Author5 Name, Author6 Name, … Author13 Name (14 authors)" in many
 

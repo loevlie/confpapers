@@ -11,7 +11,8 @@ If the proceedings aren't out yet, the conference's own schedule page is used in
 Semantic Scholar (third party) fills gaps in ICLR 2013-2023.
 
 The conference sites' robots.txt disallows /static, so nothing here reads from it. Every request goes through
-http_get, which spaces requests to each host, honours its robots.txt and backs off when a host asks it to.
+http_get, which spaces requests to each host, honours its robots.txt, backs off when a host asks it to and gives up
+quickly (Unreachable) on a host it can't reach at all.
 """
 from __future__ import annotations
 
@@ -33,8 +34,10 @@ from urllib.robotparser import RobotFileParser
 import requests
 from lxml import etree
 from lxml import html as LH
+from urllib3.exceptions import NewConnectionError  # requests' own transport
 
-from .text import bib_names, delatex, norm_title, squash
+from .text import bib_names, delatex, norm_title, plain_latex, squash  # noqa: F401 (plain_latex: sources API)
+from .text import clean_abstract as _label_and_latex
 
 VENUES = ["ICML", "NeurIPS", "ICLR", "CVPR", "ICCV", "ECCV", "EMNLP", "EMNLP-Findings"]
 FIRST_YEAR = {"ICML": 2013, "NeurIPS": 1987, "ICLR": 2013, "CVPR": 2013, "ICCV": 2013,
@@ -117,6 +120,12 @@ API_INTERVAL = {"export.arxiv.org": 3.0,         # info.arxiv.org/help/api/tou.h
                 "api.semanticscholar.org": 1.0}  # api.semanticscholar.org: 1 request a second
 MAX_PAUSE = 60     # longest a 429 or 503 makes a host's requests wait; asked for longer, the host is refused that long
 REFUSED_FOR = 600  # seconds to leave a site alone after it answers 403 Forbidden
+# A host that can't be reached at all (no network, DNS failure, refused, proxy down) gets one more try a second later,
+# not the back-off meant for busy servers. After DOWN_AFTER such failures in a row its requests fail at once for
+# DOWN_FOR seconds, so a loop over thousands of its pages ends in seconds instead of waiting on each.
+QUICK_RETRY = 1.0
+DOWN_AFTER = 3
+DOWN_FOR = 60
 
 _lock = threading.Lock()        # guards the dicts below
 _next: dict[str, float] = {}    # host -> earliest time.monotonic() its next request may start
@@ -126,6 +135,8 @@ _pace_locks: dict[str, threading.Lock] = {}
 _robot_locks: dict[str, threading.Lock] = {}
 # host -> (when it refused, for how many seconds (None: REFUSED_FOR), its response)
 _refused: dict[str, tuple[float, float | None, requests.Response]] = {}
+_fails: dict[str, int] = {}                 # host -> times in a row it couldn't be reached
+_down: dict[str, tuple[float, str]] = {}    # host -> (time.monotonic() its requests fail at once until, message)
 
 
 class Refused(requests.HTTPError):
@@ -135,6 +146,30 @@ class Refused(requests.HTTPError):
 
 class Disallowed(requests.RequestException):
     """The site's robots.txt asks programs not to read this URL, so it wasn't fetched."""
+
+
+class Unreachable(requests.ConnectionError):
+    """A host can't be reached at all: no network, a name that doesn't resolve, a refused or timed-out connection, or
+    a proxy that doesn't answer. Its message is one line, such as "can't reach api.openalex.org (no network?)"."""
+
+
+def _no_route(e: Exception) -> bool:
+    """Whether a failed request never got to its host (see Unreachable). A dropped connection or a slow answer isn't
+    this: those are retried with back-off like server errors."""
+    if isinstance(e, (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout)):
+        return True
+    return isinstance(getattr(e.args[0], "reason", None) if e.args else None, NewConnectionError)
+
+
+def _unreachable(host: str, e: Exception) -> Unreachable:
+    """The error to raise for host; DOWN_AFTER of them in a row and its requests fail at once for DOWN_FOR seconds."""
+    proxy = isinstance(e, requests.exceptions.ProxyError)
+    msg = f"can't reach {host}" + (": the proxy isn't answering (no network?)" if proxy else " (no network?)")
+    with _lock:
+        _fails[host] = n = _fails.get(host, 0) + 1
+        if n >= DOWN_AFTER:
+            _down[host] = (time.monotonic() + DOWN_FOR, msg)
+    return Unreachable(msg)
 
 
 def _refuse(host: str, r: requests.Response, seconds: float | None) -> Refused:
@@ -191,12 +226,19 @@ def _interval(url: str, s: requests.Session) -> float:
 
 def _read_robots(scheme: str, host: str, s: requests.Session) -> tuple[RobotFileParser | None, float]:
     """(host's robots.txt, seconds between requests to it). A missing or unreadable robots.txt allows everything at
-    HOST_INTERVAL: a hiccup reading it shouldn't stop a download."""
-    _pace(host, HOST_INTERVAL)
-    try:
-        r = s.get(f"{scheme}://{host}/robots.txt", timeout=(10, 30))
-    except requests.RequestException:
-        return None, HOST_INTERVAL
+    HOST_INTERVAL: a hiccup reading it shouldn't stop a download. A host that can't be reached at all (after one
+    quick retry, as in http_get) raises Unreachable instead, so its robots.txt is read when it can be."""
+    for quick in (not _fails.get(host), False):
+        _pace(host, HOST_INTERVAL)
+        try:
+            r = s.get(f"{scheme}://{host}/robots.txt", timeout=(10, 30))
+            break
+        except requests.RequestException as e:
+            if not _no_route(e):
+                return None, HOST_INTERVAL
+            if not quick or isinstance(e, requests.exceptions.ConnectTimeout):
+                raise _unreachable(host, e) from e
+            time.sleep(QUICK_RETRY)
     if r.status_code != 200:
         return None, HOST_INTERVAL
     robots = RobotFileParser()
@@ -206,6 +248,11 @@ def _read_robots(scheme: str, host: str, s: requests.Session) -> tuple[RobotFile
     return robots, max(HOST_INTERVAL, delay)
 
 
+def offline() -> bool:
+    """Whether CONFPAPERS_OFFLINE (set by `confpapers --offline`) asks for no network use at all."""
+    return os.environ.get("CONFPAPERS_OFFLINE", "").strip().lower() not in ("", "0", "false", "no")
+
+
 def http_get(url: str, tries: int = 4, wait: float = 3, **kw) -> requests.Response:
     """GET, politely, with back-off on dropped connections, rate limits and server errors.
 
@@ -213,33 +260,51 @@ def http_get(url: str, tries: int = 4, wait: float = 3, **kw) -> requests.Respon
     its robots.txt disallows raises Disallowed without being fetched. Dropped connections and server errors are
     retried after wait, 2*wait, 3*wait ... seconds. A 429 or 503 pauses every request to that host for as long as
     its Retry-After asks (or the back-off); a pause longer than MAX_PAUSE refuses the host for that long instead.
-    After a 403 the host is refused for REFUSED_FOR seconds: Refused is raised without asking it. Raises for any
-    other failure.
+    After a 403 the host is refused for REFUSED_FOR seconds: Refused is raised without asking it. A host that can't
+    be reached at all gets one quick retry (QUICK_RETRY), then Unreachable; see DOWN_AFTER. Raises for any other
+    failure. In offline mode (CONFPAPERS_OFFLINE) it raises Unreachable without trying.
     """
     host = urlsplit(url).netloc
+    if offline():  # every request goes through here: the one place offline mode is enforced
+        raise Unreachable(f"offline mode: {host} isn't contacted")
     if host in _refused:
         when, seconds, refusal = _refused[host]
         left = (REFUSED_FOR if seconds is None else seconds) - (time.time() - when)
         if left > 0:
             raise Refused(_refusal(host, refusal, left), response=refusal)
+    if host in _down and _down[host][0] > time.monotonic():
+        raise Unreachable(_down[host][1])
     if not hasattr(_local, "s"):
         _local.s = requests.Session()
         _local.s.headers["User-Agent"] = USER_AGENT
     s = _local.s
     # A stand-in session (as in tests) reaches no site: no robots.txt to read, no one to space requests out for.
     interval = _interval(url, s) if isinstance(s, requests.Session) else 0.0
-    for i in range(tries):
-        last = i == tries - 1
+    quick = not _fails.get(host)  # a host that just failed doesn't get another quick retry
+    n = 0
+    while True:
+        n += 1
+        last = n >= tries
         _pace(host, interval)
         try:
             r = s.get(url, timeout=(15, 120), **kw)
-        except _RETRY:
+        except _RETRY as e:
+            if _no_route(e):
+                if quick and not isinstance(e, requests.exceptions.ConnectTimeout):  # that one waited long enough
+                    quick, n = False, n - 1
+                    time.sleep(QUICK_RETRY)
+                    continue
+                raise _unreachable(host, e) from e
             if last:
                 raise
-            time.sleep(wait * (i + 1))
+            time.sleep(wait * n)
             continue
+        if host in _fails:
+            with _lock:
+                _fails.pop(host, None)
+                _down.pop(host, None)
         if r.status_code in (429, 503):  # too many requests, or overloaded: the whole host waits, not just this one
-            pause = _retry_after(r, wait * (i + 1))
+            pause = _retry_after(r, wait * n)
             if pause > MAX_PAUSE:
                 raise _refuse(host, r, min(pause, REFUSED_FOR))
             with _lock:
@@ -247,13 +312,12 @@ def http_get(url: str, tries: int = 4, wait: float = 3, **kw) -> requests.Respon
             if not last:
                 continue
         elif r.status_code >= 500 and not last:
-            time.sleep(min(_retry_after(r, wait * (i + 1)), MAX_PAUSE))
+            time.sleep(min(_retry_after(r, wait * n), MAX_PAUSE))
             continue
         elif r.status_code == 403:
             raise _refuse(host, r, None)
         r.raise_for_status()
         return r
-    raise AssertionError("unreachable")
 
 
 def _text(url: str, missing_ok: bool = False) -> str:
@@ -337,12 +401,13 @@ def clean_name(name: str) -> str:
 
 
 _SOFT_HYPHEN_CAPS = re.compile(r"(?<=[a-z])\(cid:173\)\s*(?=[A-Z])")
-
-
 def clean_abstract(text: str) -> str:
-    """Drop the (cid:NNN) codes PDF extraction leaves for glyphs it can't map. (cid:173) is a soft hyphen where
-    a word was broken across lines: "inaccu(cid:173) rate" is "inaccurate", but "Polak(cid:173) Ribiere" keeps
-    its hyphen. Other codes (ligatures, symbols) can't be recovered and are dropped."""
+    """Tidy an abstract from any site: drop a leading "Abstract:" label, write LaTeX text formatting as plain text
+    (plain_latex; math stays as it is), and drop the (cid:NNN) codes PDF extraction leaves for glyphs it can't map.
+    (cid:173) is a soft hyphen where a word was broken across lines: "inaccu(cid:173) rate" is "inaccurate", but
+    "Polak(cid:173) Ribiere" keeps its hyphen. Other codes (ligatures, symbols) can't be recovered and are dropped.
+    Text with none of these is returned as it is."""
+    text = _label_and_latex(text)
     if "(cid:" not in text:
         return text
     text = re.sub(r"\(cid:173\)\s*", "", _SOFT_HYPHEN_CAPS.sub("-", text))
@@ -522,8 +587,9 @@ def parse_presentations(text: str, out: dict[str, str] | None = None) -> dict[st
 def presentations(venue: str, year: int) -> dict[str, str]:
     """How each paper was presented, from the schedule's Oral and Spotlight pages (2013 on).
 
-    From 2023 spotlights are marked only on the (large) poster page, so that is read too.
-    Empty if the schedule names no orals or spotlights.
+    From 2023 spotlights are marked only on the (large) poster page, so that is read too. Where the schedule marks
+    none (NeurIPS 2026, ICML 2026), the conference site's own list of spotlights is used (event_lists).
+    Empty if neither names any orals or spotlights.
     """
     if venue not in SCHEDULE_HOST or year < 2013:
         return {}
@@ -534,7 +600,70 @@ def presentations(venue: str, year: int) -> dict[str, str]:
         out: dict[str, str] = {}
         for text in texts:
             parse_presentations(text, out)
+    if year >= 2023 and "spotlight" not in out.values():
+        for label, url in event_lists(venue, year):
+            if _kind(label) == "spotlight":
+                for title in parse_event_list(_text(url, True)):
+                    if out.get(key := norm_title(title)) != "oral":
+                        out[key] = "spotlight"
     return out if {"oral", "spotlight"} & set(out.values()) else {}
+
+
+# Lists of a track's papers on a conference site; their label names the track. NeurIPS renamed Datasets & Benchmarks
+# to Evaluations & Datasets in 2026.
+_TRACK_LIST = re.compile(r"(?i)\bdatasets? (?:&|and) benchmarks?\b|\bevaluations? (?:&|and) datasets?\b")
+_menus: dict[tuple[str, int], tuple[float, list[tuple[str, str]]]] = {}
+
+
+def event_lists(venue: str, year: int) -> list[tuple[str, str]]:
+    """(label, URL) of each list of events the menu of the conference's site offers for the year ("Spotlights",
+    "Spotlight Posters", "Datasets & Benchmarks" ...), for every city of a conference held in several. Some years'
+    schedules mark spotlights or tracks only this way. Read once per ten minutes, so fetch() reads the menu once."""
+    with _pages_lock:
+        lock = _page_locks.setdefault(f"menu {venue} {year}", threading.Lock())
+    with lock:
+        hit = _menus.get((venue, year))
+        if hit and time.time() < hit[0]:
+            return hit[1]
+        root = f"https://{SCHEDULE_HOST[venue]}/virtual/{year}/"
+        text = _text(root + "index.html", True)
+        cities = list(dict.fromkeys(re.findall(rf"/virtual/{year}/loc/([\w-]+)/", text)))
+        menu = _menu(text, year)
+        if not menu and cities:  # a page that only links to each city's site
+            menu = _menu(_text(f"{root}loc/{cities[0]}/index.html", True), year)
+        out: dict[tuple[str, str], None] = {}
+        for label, path in menu:  # one city's lists stand for every city's
+            m = re.fullmatch(rf"/virtual/{year}/loc/[\w-]+/(.+)", path)
+            out.update(((label, urljoin(root, p)), None) for p in ([f"loc/{c}/{m[1]}" for c in cities] if m else [path]))
+        _menus[venue, year] = (time.time() + 600, list(out))
+        return list(out)
+
+
+def _menu(text: str, year: int) -> list[tuple[str, str]]:
+    return [(_txt(a), a.get("href")) for a in _doc(text).xpath(
+        f'//a[starts-with(@href,"/virtual/{year}/")][contains(@href,"/events/")]') if _txt(a)]
+
+
+def parse_event_list(text: str) -> list[str]:
+    """Titles of the posters and orals on one of the site's event lists (talks and other events are left out)."""
+    out = []
+    for card in _doc(text).xpath('//div[contains(concat(" ", normalize-space(@class), " "), " event-card ")]'):
+        kind = (card.get("data-event-type") or "").lower()
+        title = _txt(next(iter(card.xpath('.//*[contains(@class,"event-title")]')), None))
+        if title and ("poster" in kind or "oral" in kind):
+            out.append(title)
+    return out
+
+
+def list_tracks(venue: str, year: int) -> dict[str, str]:
+    """norm_title -> track ("datasets and benchmarks", "evaluations and datasets") from the site's lists of a track's
+    papers, which its schedule doesn't mark (NeurIPS 2025-2026)."""
+    out: dict[str, str] = {}
+    for label, url in event_lists(venue, year):
+        if _TRACK_LIST.search(label):
+            for title in parse_event_list(_text(url, True)):
+                out.setdefault(norm_title(title), squash(label).lower().replace("&", "and"))
+    return out
 
 
 # ---------------------------------------------------------------- ICLR
@@ -1171,12 +1300,21 @@ def _listing(venue: str, year: int) -> list[Paper]:
                 warnings.warn(f"{venue} {year} proceedings list only {len(papers)} papers so far; using the "
                               f"conference schedule ({len(sched)}). Later: confpapers sync {venue} {year} --refresh")
             papers = sched
+            try:  # the schedule files a Datasets & Benchmarks paper as a plain poster; the site's list of them doesn't
+                tracks = list_tracks(venue, year)
+            except requests.RequestException as e:
+                warnings.warn(f"{venue} {year}: track lists unavailable ({e.__class__.__name__}); papers are filed "
+                              "under main")
+                tracks = {}
+            for p in papers:
+                if p.track == "main":
+                    p.track = tracks.get(norm_title(p.title), "main")
     return papers
 
 
 def tidy(papers: list[Paper], venue: str) -> None:
-    """Undo escaping the sites left in: entities, BibTeX accents, footnote marks on names, HTML tags and
-    PDF-extraction codes in abstracts."""
+    """Undo escaping the sites left in: entities, BibTeX accents, footnote marks on names, and in abstracts HTML
+    tags, LaTeX text formatting, an "Abstract:" label and PDF-extraction codes."""
     for p in papers:
         p.authors = [n for n in map(clean_name, p.authors) if n]
         p.abstract = clean_abstract(strip_tags(p.abstract))
@@ -1223,27 +1361,30 @@ _told: dict[str, float] = {}
 def fetch_details(page: str) -> tuple[str, list[str]]:
     """Read (abstract, authors) from a paper's own page. Authors only come from conference-site pages.
 
-    A site that refuses (403), or whose robots.txt disallows its pages, gives ("", []) for each of them, with one
-    warning instead of one per page. So does a blank page.
+    A site that refuses (403), whose robots.txt disallows its pages, or that can't be reached (after a few tries it
+    isn't asked again for a while; see DOWN_AFTER) gives ("", []) for each of them, with one warning instead of one
+    per page. So does a blank page.
     """
     try:
         doc = _doc(_text(page))
-    except (Refused, Disallowed) as e:
+    except (Refused, Disallowed, Unreachable) as e:
         host, now = urlsplit(page).netloc, time.time()
         with _pages_lock:
             first = now - _told.get(host, -REFUSED_FOR) >= REFUSED_FOR
             if first:
                 _told[host] = now
         if first:
-            warnings.warn(str(e))
+            warnings.warn(f"{e}; its pages are skipped for now" if isinstance(e, Unreachable) else str(e))
         return "", []
     abstract = ""
     for xp in ('//*[@id="abstract"]', '//*[contains(@class,"paper-abstract")]',
                '//*[contains(@class,"abstract-text-inner")]', '//*[@id="abstractExample"]'):
         for el in doc.xpath(xp):
             # Old NeurIPS pages nest <p> in <p>; the parser then moves the text to the next sibling.
-            text = _txt(el) or _txt(el.getnext())
-            abstract = re.sub(r"^Abstract:?\s*", "", text).strip('"').strip()
+            raw = el.text_content() if _txt(el) or el.getnext() is None else el.getnext().text_content()
+            # A heading ("Abstract" on a line of its own, or run into the text) isn't part of it; nor is a label
+            # ("Abstract: ...", which clean_abstract drops). "Abstract Meaning Representation ..." is.
+            abstract = squash(re.sub(r"^\s*Abstract(?:\s*:?[ \t]*\n|(?=[A-Z][a-z]))", "", raw)).strip('"').strip()
             if abstract:
                 break
         if abstract:

@@ -125,3 +125,39 @@ def test_exact_prefix_search(store, monkeypatch):
     assert titles(store.search("=agentic*", "NeurIPS", title_only=True)) == ["AgenticOCR", "Agentically Done"]
     assert titles(store.search("=agentic", "NeurIPS", title_only=True)) == []
     assert titles(store.search("agent -=agentic*", "NeurIPS", title_only=True)) == ["Agent Plans"]
+
+
+# ---------------------------------------------------------------- explain: what each term matched
+
+def test_explain_shows_what_stemming_matched(store):
+    assert store.explain("agentic", title_only=True) == [("agentic", [("agent", 1), ("agentic", 1), ("agents", 1)])]
+    assert store.explain("=agentic", title_only=True) == [("=agentic", [("agentic", 1)])]
+    assert store.explain("=agentic") == [("=agentic", [("agentic", 2)])]  # a title and an abstract
+    assert store.explain("agents") == [("agents", [("agent", 2), ("agentic", 2), ("agents", 2)])]
+
+
+def test_explain_terms_phrases_and_filters(store):
+    got = store.explain('"tool use" OR planning OR (agent NOT schrodinger) -multi', limit=None)
+    assert [t for t, _ in got] == ['"tool use"', "planning", "agent"]  # excluded terms aren't explained
+    assert dict(got)['"tool use"'] == [("tool use", 1)] and dict(got)["planning"] == [("plan", 1), ("plans", 1)]
+    assert store.explain("models =agentic* -=agents") == [("models", [("models", 1)]), ("=agentic*", [("agentic", 1)])]
+    assert store.explain("schrödinger") == [("schrödinger", [("schrodinger", 1)])]  # shown without accents
+    assert store.explain("agent", title_only=True, limit=1) == [("agent", [("agent", 1)])]
+    assert store.explain("agent", author="Nobody") == [("agent", [])]
+    assert store.explain("agent", venues="NeurIPS") == [("agent", [])]
+    assert store.explain("") == [] and store.explain("-agent") == []
+    with pytest.raises(ValueError):
+        store.explain("=agentic OR x")
+
+
+def test_explain_prefix_and_word_shapes(store, monkeypatch):
+    monkeypatch.setattr(sources, "fetch", lambda v, y: [Paper(v, y, t, ["A"], "", id=f"{v}-{y}/{i}") for i, t in
+                                                        enumerate(["Happy Agents", "Happiness and Chain-of-Thought",
+                                                                   "Chains of Thought Happen", "AgenticOCR"])])
+    store.ensure(["NeurIPS"], [2026])
+    q = dict(venues="NeurIPS", title_only=True)
+    assert store.explain("happy", **q) == [("happy", [("happiness", 1), ("happy", 1)])]  # happi*, not "happen"
+    assert store.explain("happ*", **q) == [("happ*", [("happen", 1), ("happiness", 1), ("happy", 1)])]
+    assert store.explain('"chain of thought"', **q) == [('"chain of thought"', [("chain of thought", 1),
+                                                                                  ("chains of thought", 1)])]
+    assert store.explain("=agentic*", **q) == [("=agentic*", [("agenticocr", 1)])]

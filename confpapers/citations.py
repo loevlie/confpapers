@@ -14,6 +14,7 @@ import os
 import re
 import time
 import unicodedata
+import warnings
 import zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from .sources import Paper, _openalex_abstract, http_get
+from .sources import Paper, Unreachable, _openalex_abstract, http_get
 from .text import bib_names, norm_title, squash
 
 API = "https://api.openalex.org/"
@@ -53,14 +54,16 @@ class OverBudget(ValueError):
 # ---------------------------------------------------------------- requests
 
 def _get(path: str, **params) -> dict:
-    """One OpenAlex request. Waits out per-second limits and server errors; fails at once if the day's budget
-    is spent."""
+    """One OpenAlex request. Waits out per-second limits, server errors and dropped connections; fails at once if
+    the day's budget is spent or OpenAlex can't be reached at all (sources.Unreachable)."""
     key = os.environ.get("OPENALEX_API_KEY")
     params = {**params, **({"api_key": key} if key else {})}
     for attempt in range(4):
         try:
             r = http_get(API + path, tries=1, params=params)
             break
+        except Unreachable:  # http_get already tried twice; no network won't come back in a few seconds
+            raise
         except requests.HTTPError as e:
             r = e.response
             wait = _seconds(r.headers.get("Retry-After"))
@@ -269,12 +272,25 @@ def _completion(store, text: str) -> str:
     return next(iter(hits.values())) if len(hits) == 1 and key not in hits else ""
 
 
+_LOOKUP_LINK = re.compile(r"arxiv\.org/(?:abs|pdf)/\d{4}\.\d{4,5}|doi\.org/10\.|openalex\.org/W\d", re.I)
+
+
+def lookup_text(store, text: str) -> str:
+    """What to look a paper up by in OpenAlex: for a stored paper's id ("ICML-2023/pmlr-v202-leviathan23a") its DOI,
+    else an arXiv, DOI or OpenAlex link of its own, else its title; any other text as it is."""
+    p = next(iter(store.by_ids([text.strip()])), None) if "/" in text else None
+    if p is None:
+        return text
+    return p.doi or next((u for u in (p.url, p.pdf) if u and _LOOKUP_LINK.search(u)), "") or p.title
+
+
 def resolve(store, text: str, refresh: bool = False) -> list[dict]:
-    """find_work, remembered for CACHE_DAYS (a title search costs 10 credits).
+    """find_work, remembered for CACHE_DAYS (a title search costs 10 credits). text may also be a stored paper's id.
 
     If OpenAlex has nothing close to the text but it is part of exactly one stored title ("Adaptive Budget
     Allocation"), that title is looked up instead.
     """
+    text = lookup_text(store, text)
     key = "find:" + squash(text).lower()
     hit = None if refresh else _load(store, key)
     if hit:
@@ -323,10 +339,10 @@ def _words(title: str) -> set[str]:
 
 
 def _link(url: str) -> str:
-    """A paper URL or DOI in comparable form. ACL DOIs (10.18653/v1/X) are aclanthology.org/X."""
+    """A paper URL or DOI in comparable form. ACL DOIs (10.18653/v1/X; from 2026 10.18653/X) are aclanthology.org/X."""
     u = url.split("://", 1)[-1].lower().rstrip("/").removeprefix("www.").removeprefix("dx.")
-    if u.startswith("doi.org/10.18653/v1/"):
-        return "aclanthology.org/" + u[len("doi.org/10.18653/v1/"):]
+    if u.startswith("doi.org/10.18653/"):
+        return "aclanthology.org/" + u[len("doi.org/10.18653/"):].removeprefix("v1/")
     if u.startswith("doi.org/10.48550/arxiv."):
         return "arxiv.org/abs/" + u[len("doi.org/10.48550/arxiv."):]
     return u.replace("openreview.net/pdf?", "openreview.net/forum?").replace("arxiv.org/pdf/", "arxiv.org/abs/")
@@ -685,7 +701,8 @@ def citation_counts(store, papers: list[Paper], refresh: bool = False, log=lambd
     """Set p.citations for papers that lack it, e.g. a page of search results. Returns how many have a count.
 
     Uses OpenAlex's autocomplete, which costs no credits: one or two requests per paper, WORKERS at a time, each
-    answer cached for CACHE_DAYS (papers OpenAlex doesn't have too).
+    answer cached for CACHE_DAYS (papers OpenAlex doesn't have too). If OpenAlex can't be reached or fails, the
+    papers not yet looked up keep citations None and one warning says so: the papers themselves are still good.
     """
     todo = []
     for p in papers:
@@ -697,7 +714,26 @@ def citation_counts(store, papers: list[Paper], refresh: bool = False, log=lambd
                 todo.append(p)
     if len(todo) > 8:
         log(f"looking up citation counts for {len(todo)} papers ...")
-    for p, n in zip(todo, _parallel(_count, todo)):
-        p.citations = n
-        _save(store, "count:" + p.id, -1 if n is None else n, None)
+    failed: list[Exception] = []
+
+    def count(p: Paper):
+        if failed:  # one failure stops the rest: no network, a spent budget or a struggling server won't change
+            return failed
+        try:
+            return _count(p)
+        except (requests.RequestException, OverBudget) as e:
+            failed.append(e)
+            return failed
+    missing = 0
+    for p, n in zip(todo, _parallel(count, todo)):
+        if n is failed:
+            missing += 1
+        else:
+            p.citations = n
+            _save(store, "count:" + p.id, -1 if n is None else n, None)
+    if failed:
+        e = failed[0]
+        why = (str(e) if isinstance(e, (Unreachable, OverBudget)) else f"HTTP {e.response.status_code}"
+               if isinstance(e, requests.HTTPError) and e.response is not None else e.__class__.__name__)
+        warnings.warn(f"no citation counts for {missing} of {len(todo)} papers: {why}")
     return sum(p.citations is not None for p in papers)

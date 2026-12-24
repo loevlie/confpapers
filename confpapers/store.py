@@ -21,7 +21,8 @@ import requests
 
 from . import sources
 from .sources import VENUES, NotAvailable, Paper, venue_name
-from .text import fts_query, has_exact, name_matches, name_tokens, norm_title, parse_years, split_exact, split_query
+from .text import (_exact_pattern, _fold, clean_abstract, fts_query, has_exact, name_matches, name_tokens,
+                   norm_title, parse_years, plain_letters, query_terms, split_exact, split_query, title_keys)
 
 COLS = ["id", "venue", "year", "track", "title", "authors", "abstract", "url", "pdf", "page", "source"]
 # The original layout (schema version 0). MIGRATIONS below bring it up to date.
@@ -61,6 +62,12 @@ MIGRATIONS = [
         "CREATE TABLE IF NOT EXISTS unavailable(venue TEXT, year INTEGER, reason TEXT, at TEXT, "
         "PRIMARY KEY(venue, year))",
     ],
+    [  # 3: ligatures and other letters in another shape stored as plain letters, so "unified" finds "Uniﬁed", and
+        # no "Abstract:" label in front of abstracts. Only rows that change are written; the trigger re-indexes them.
+        "UPDATE papers SET title = plain_letters(title), authors = plain_letters(authors), "
+        "abstract = clean_abstract(plain_letters(abstract)) WHERE title <> plain_letters(title) "
+        "OR authors <> plain_letters(authors) OR abstract <> clean_abstract(plain_letters(abstract))",
+    ],
 ]
 RUNTIME_FIELDS = {"citations"}  # Paper fields that describe a lookup, not the paper; never stored
 SORTS = ("relevance", "year", "oldest", "title")
@@ -90,6 +97,17 @@ def _venues(venues) -> list[str]:
     if any(isinstance(v, str) and v.strip().lower() == "all" for v in names):
         return list(VENUES)
     return list(dict.fromkeys(map(venue_name, names)))
+
+
+def _tidy(text: str, abstract: bool = False) -> str:
+    """Text as it's stored: plain letters for ligatures and the like, and no "Abstract:" label on an abstract."""
+    text = plain_letters(text)
+    return clean_abstract(text) if abstract else text
+
+
+def _names(author) -> list[list[str]]:
+    """Name tokens for each person in author: a name, or a list of names that must all be among a paper's authors."""
+    return [t for a in _as_list(author) if (t := name_tokens(a))]
 
 
 def _recheck_after(year: int) -> timedelta:
@@ -122,6 +140,8 @@ class Store:
         self.db = sqlite3.connect(path, timeout=30)
         self.db.create_function("norm_title", 1, norm_title, deterministic=True)
         self.db.create_function("has_exact", 2, has_exact, deterministic=True)
+        self.db.create_function("plain_letters", 1, plain_letters, deterministic=True)
+        self.db.create_function("clean_abstract", 1, clean_abstract, deterministic=True)
         self.db.execute("PRAGMA temp_store=MEMORY")  # big result sets are sorted in memory, not in temp files
         self.db.execute("PRAGMA cache_size=-65536")  # up to 64 MB of pages
         if self.db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
@@ -221,7 +241,8 @@ class Store:
             for c, v in old.get(key, {}).items():
                 if v and not getattr(p, c):
                     setattr(p, c, v)
-            p.abstract = p.abstract or ""
+            p.title, p.abstract = _tidy(p.title), _tidy(p.abstract or "", True)
+            p.authors = list(map(_tidy, p.authors or []))
             rows.append([json.dumps(getattr(p, c), ensure_ascii=False) if c in self._json else getattr(p, c)
                          for c in self.cols] + [key])
         cols = ",".join(f'"{c}"' for c in self.cols + ["tkey"])
@@ -284,7 +305,7 @@ class Store:
         where, args, match = ["1"], [], []
         cols = "{title}" if title_only else "{title abstract}"
         text = "p.title" if title_only else "(p.title || ' ' || p.abstract)"
-        query, exclude = split_query(query)
+        query, exclude = split_query(plain_letters(query))
         query, exact = split_exact(query)
         if exact and re.search(r"(^|\s)(OR|NOT)(\s|$)|[()]", query):
             raise ValueError("=exact terms can't be mixed with OR, parentheses or a NOT after other words; use them "
@@ -296,8 +317,7 @@ class Store:
             if q := fts_query(f'"{term.rstrip("*")}"{star}', True):
                 match.append(f"{cols} : ({q})")
         ranked = bool(match)
-        if author and (names := name_tokens(author)):
-            # Candidates only; _author_filter then checks that one author has all the names.
+        for names in _names(author):  # candidates only; _author_filter then checks that one author has all the names
             match.append("authors : (" + " AND ".join(f'"{t}"' + "*" * (len(t) == 1) for t in names) + ")")
         if match:
             where.append("fts MATCH ?")
@@ -322,9 +342,10 @@ class Store:
         return " AND ".join(where), args, bool(match), ranked
 
     @staticmethod
-    def _author_filter(author: str) -> Callable[[list[str]], bool] | None:
-        names = name_tokens(author) if author else []
-        return (lambda authors: any(name_matches(names, a) for a in authors)) if names else None
+    def _author_filter(author) -> Callable[[list[str]], bool] | None:
+        """Whether a paper's authors include every person named in author (a name or a list of names)."""
+        people = _names(author)
+        return (lambda authors: all(any(name_matches(n, a) for a in authors) for n in people)) if people else None
 
     @staticmethod
     def _checked(fn, query, *args):
@@ -337,13 +358,15 @@ class Store:
                 raise
             raise ValueError(f"can't search for {query!r}: {e}") from None
 
-    def search(self, query: str = "", venues=None, years=None, author: str = "", track=None,
+    def search(self, query: str = "", venues=None, years=None, author: str | list[str] = "", track=None,
                title_only: bool = False, limit: int | None = None, *, sort: str = "relevance",
                offset: int = 0, presentation=None) -> list[Paper]:
         """Papers matching every filter: best match first, or newest first when there's no query.
 
-        query: words ANDed over title and abstract; "a phrase", OR, NOT, (...), pre* and -excluded work.
-        author: one person's name, in any order; case, accents and initials ("K. He") are forgiven.
+        query: words ANDed over title and abstract; "a phrase", OR, NOT, (...), pre* and -excluded work. A paper
+        titled exactly as the query, or as a "phrase" in it, comes first, then titles that start with it.
+        author: one person's name, in any order; case, accents and initials ("K. He") are forgiven. A list of
+        names keeps papers by all of them.
         sort: relevance, year (newest first), oldest or title. offset skips that many results (for paging).
         presentation: "oral", "spotlight" or "poster", or a list of them (where the conference schedule says).
         """
@@ -356,20 +379,37 @@ class Store:
         venues, years, track = self._scope(venues, years, track)
         where, args, join, ranked = self._where(query, venues, years, author, track, title_only, presentation)
         rank = ["bm25(fts, 10, 1, 1)"] if ranked else []
-        order = {"relevance": rank + ["p.year DESC"], "year": ["p.year DESC"] + rank, "oldest": ["p.year"] + rank,
-                 "title": ["p.title COLLATE NOCASE", "p.year DESC"]}[sort] + ["p.venue", "p.rid"]
+        first, first_args = (self._title_first(query, venues, years, track, presentation)
+                             if ranked and sort == "relevance" else ([], []))
+        order = {"relevance": first + rank + ["p.year DESC"], "year": ["p.year DESC"] + rank,
+                 "oldest": ["p.year"] + rank, "title": ["p.title COLLATE NOCASE", "p.year DESC"]}[sort]
+        order += ["p.venue", "p.rid"]
         sql = (f"SELECT {self._select} FROM papers p {'JOIN fts ON fts.rowid = p.rid' if join else ''} "
                f"WHERE {where} ORDER BY {', '.join(order)}")
         keep = self._author_filter(author)
         if keep is None and (limit is not None or offset):
             sql += f" LIMIT {int(limit) if limit is not None else -1} OFFSET {int(offset)}"
-        found = self._papers(self.db.execute(sql, args))
+        found = self._papers(self.db.execute(sql, args + first_args))
         if keep is not None:
             found = [p for p in found if keep(p.authors)]
             found = found[offset:offset + limit if limit is not None else None]
         return found
 
-    def count(self, query: str = "", venues=None, years=None, author: str = "", track=None,
+    def _title_first(self, query, venues, years, track, presentation) -> tuple[list[str], list]:
+        """ORDER BY terms (and their arguments) that put papers titled exactly as the query, or as a "phrase" in it,
+        first and titles that start with it next, if such a paper is in scope. Otherwise none, and bm25 ranks."""
+        keys = title_keys(query)
+        if not keys:
+            return [], []
+        where, args, *_ = self._where("", venues, years, "", track, False, presentation)
+        found = [k for (k,) in self.db.execute(f"SELECT DISTINCT p.tkey FROM papers p WHERE p.tkey IN "
+                                               f"({','.join('?' * len(keys))}) AND {where}", keys + args)]
+        if not found:
+            return [], []
+        starts = " OR ".join(["instr(p.tkey, ?) = 1"] * len(found))
+        return [f"CASE WHEN p.tkey IN ({','.join('?' * len(found))}) THEN 0 WHEN {starts} THEN 1 ELSE 2 END"], found * 2
+
+    def count(self, query: str = "", venues=None, years=None, author: str | list[str] = "", track=None,
               title_only: bool = False, *, presentation=None) -> int:
         """How many papers search() would return, without building them."""
         if self._author_filter(author):
@@ -384,7 +424,7 @@ class Store:
         return self.db.execute(f"SELECT COUNT(*) FROM papers p {'JOIN fts ON fts.rowid = p.rid' if join else ''} "
                                f"WHERE {where}", args).fetchone()[0]
 
-    def trend(self, query: str = "", venues=None, years=None, author: str = "", track=None,
+    def trend(self, query: str = "", venues=None, years=None, author: str | list[str] = "", track=None,
               title_only: bool = False, *, presentation=None) -> list[tuple[str, int, int, int]]:
         """(venue, year, matching papers, all papers) for each stored venue-year in scope: how a topic grew.
 
@@ -410,6 +450,60 @@ class Store:
         return {(v, y): n for v, y, n in self.db.execute(
             f"SELECT p.venue, p.year, COUNT(*) FROM papers p {'JOIN fts ON fts.rowid = p.rid' if join else ''} "
             f"WHERE {where} GROUP BY 1, 2", args)}
+
+    def explain(self, query: str, *, venues=None, years=None, title_only: bool = False, track=None,
+                presentation=None, author=None, limit: int | None = 10) -> list[tuple[str, list[tuple[str, int]]]]:
+        """What each term of the query found: the words it matched in the matching papers, with how many of those
+        papers have each, most first. The index matches stems, so explain("transformer") gives
+        [("transformer", [("transformer", 812), ("transformers", 301), ("transformation", 34)])]. An =exact term
+        matches only itself (with a trailing *, the words starting with it); a "phrase" is counted as a whole.
+        Words are in lower case without accents. limit: how many words per term (None for all).
+        """
+        return self._checked(self._explain, query, venues, years, title_only, track, presentation, author, limit)
+
+    def _explain(self, query, venues, years, title_only, track, presentation, author, limit):
+        query = plain_letters(query or "")
+        terms = {t: re.findall(r"[^\W_]+", _fold(t)) for t in query_terms(query)}  # term -> its words
+        if not terms:
+            return []
+        vs, ys, tr = self._scope(venues, years, track)
+        where, args, join, _ = self._where(query, vs, ys, author, tr, title_only, _as_list(presentation))
+        text = "p.title" if title_only else "p.title || ' ' || coalesce(p.abstract, '')"
+        keep = self._author_filter(author)
+        texts = [_fold(t) for t, a in self.db.execute(
+            f"SELECT {text}, p.authors FROM papers p {'JOIN fts ON fts.rowid = p.rid' if join else ''} WHERE {where}",
+            args) if not keep or keep(json.loads(a or "[]"))]
+        # A word in the text matches a query word if their stems are the same (for pre*, if its stem starts with the
+        # query word's). Words with a stem start with it, but for its last letter: happy -> happi, hoping -> hope.
+        target = self._stems(sorted({w for t, ws in terms.items() if t[0] != "=" for w in ws}))
+        heads = {s[:-1] if len(s) > 2 and s[-1] in "ie" else s for s in target.values()}
+        seen = [set() for _ in texts]
+        if heads:
+            find = re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, sorted(heads, key=len, reverse=True)))
+                              + r")[^\W_]*")
+            seen = [set(find.findall(t)) for t in texts]
+        stems = self._stems(sorted(set().union(*seen)))  # of every candidate word
+        out = []
+        for term, ws in terms.items():
+            if term[0] == "=":  # matched as written; has_exact's pattern, with the rest of the last word if pre*
+                pattern = _exact_pattern(term[1:].strip('"*') + "*" * term.endswith("*"))
+                pattern = re.compile(pattern.pattern + r"\w*" * term.endswith("*"))
+                found = Counter(f for t in texts for f in {" ".join(re.findall(r"\w+", m)) for m in pattern.findall(t)})
+            else:
+                last = len(ws) - 1 if term.endswith("*") else -1
+                allowed = [{w for w, s in stems.items() if s == target[q] or (i == last and s.startswith(target[q]))}
+                           for i, q in enumerate(ws)]
+                found = Counter()
+                if len(ws) == 1:
+                    found.update(w for s in seen for w in s & allowed[0])
+                elif all(allowed):
+                    pattern = re.compile(r"(?<![^\W_])" + r"[\W_]+".join(
+                        "(" + "|".join(sorted(map(re.escape, a), key=len, reverse=True)) + ")" for a in allowed)
+                        + r"(?![^\W_])")
+                    found.update(f for t, s in zip(texts, seen) if all(s & a for a in allowed)
+                                 for f in {" ".join(g) for g in pattern.findall(t)})
+            out.append((term, sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]))
+        return out
 
     def lookup(self, text: str) -> Paper | None:
         """The stored paper whose id is `text` or whose title is `text` (ignoring case, accents and punctuation);
@@ -452,21 +546,30 @@ class Store:
         match = "{title abstract} : (" + " OR ".join(f'"{w}"' for w in terms) + ")"
         return self._papers(self.db.execute(sql, [match, key] + args))
 
-    def _distinctive(self, words: Counter, k: int, stored: bool) -> list[str]:
-        """The k words with the highest weight x rarity in the index, one per stem."""
+    def _tokens(self, words: list[str], sql: str) -> list[tuple]:
+        """The rows sql gives with words tokenized as the index does them: temp.mlt_terms holds (term, doc, col,
+        offset) for each token, doc being the word's place in words; temp.vocab is the index's (term, doc, cnt)."""
         db = self.db
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.mlt USING fts5(w, "
                    "tokenize='porter unicode61 remove_diacritics 2')")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.mlt_terms USING fts5vocab(temp, mlt, 'instance')")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.vocab USING fts5vocab(main, fts, 'row')")
-        listed = list(words)
         with db:  # writes only to the temp database, then releases the read lock
             db.execute("DELETE FROM temp.mlt")
-            db.executemany("INSERT INTO temp.mlt(rowid, w) VALUES (?, ?)", enumerate(listed))
-            # (stem, which word, how many papers have it) for each word found in the index
-            found = db.execute("SELECT m.term, m.doc, v.doc FROM temp.mlt_terms m "
-                               "JOIN temp.vocab v ON v.term = m.term").fetchall()
-        n = db.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
+            db.executemany("INSERT INTO temp.mlt(rowid, w) VALUES (?, ?)", enumerate(words))
+            return db.execute(sql).fetchall()
+
+    def _stems(self, words: list[str]) -> dict[str, str]:
+        """Each word's stem, as the index stores it."""
+        return {words[i]: s for i, s in self._tokens(words, "SELECT doc, term FROM temp.mlt_terms WHERE offset = 0")}
+
+    def _distinctive(self, words: Counter, k: int, stored: bool) -> list[str]:
+        """The k words with the highest weight x rarity in the index, one per stem."""
+        listed = list(words)
+        # (stem, which word, how many papers have it) for each word found in the index
+        found = self._tokens(listed, "SELECT m.term, m.doc, v.doc FROM temp.mlt_terms m "
+                                     "JOIN temp.vocab v ON v.term = m.term")
+        n = self.db.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
         best: dict[str, tuple[float, str]] = {}
         for stem, i, df in found:
             if df > max(n // 10, 10) or (stored and df < 2):  # too common to say much, or only in this paper
@@ -538,6 +641,7 @@ class Store:
                 except requests.RequestException as e:
                     warnings.warn(f"{p.page}: {e.__class__.__name__}")
                     abstract, authors = "", []
+                abstract, authors = _tidy(abstract, True), list(map(_tidy, authors))
                 if (abstract and not p.abstract) or (authors and not p.authors):
                     filled += bool(abstract and not p.abstract)
                     p.abstract, p.authors = p.abstract or abstract, p.authors or authors
@@ -575,7 +679,7 @@ def _download(todo: list[tuple[str, int]]):
         yield done.get()
 
 
-def papers(venues=None, years=None, query: str = "", author: str = "", track=None, title_only: bool = False,
+def papers(venues=None, years=None, query: str = "", author: str | list[str] = "", track=None, title_only: bool = False,
            limit: int | None = None, abstracts: bool = False, store: Store | None = None,
            sort: str = "relevance", presentation=None) -> list[Paper]:
     """Papers matching the filters. Venue-years named explicitly are downloaded on first use.

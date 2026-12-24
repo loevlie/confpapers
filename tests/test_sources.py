@@ -686,7 +686,7 @@ class FakeSite(requests.Session):
 @pytest.fixture
 def net(monkeypatch):
     """Fresh per-host state for http_get, and a way to plug in a FakeSite."""
-    for name in ("_next", "_paused", "_pace_locks", "_robots", "_robot_locks", "_refused", "_told"):
+    for name in ("_next", "_paused", "_pace_locks", "_robots", "_robot_locks", "_refused", "_told", "_fails", "_down"):
         monkeypatch.setattr(sources, name, {})
 
     def plug(answers):
@@ -894,3 +894,292 @@ def test_failed_schedule_keeps_the_proceedings(monkeypatch, recwarn):
     monkeypatch.setattr(sources, "neurips", lambda y: [])
     with pytest.raises(requests.ConnectionError):  # nothing else to go on: the failure is reported, not "no papers"
         sources._listing("NeurIPS", year)
+
+
+# ---------------------------------------------------------------- hosts that can't be reached
+
+def no_route(proxy=False):
+    """The error requests raises when a connection can't even start (DNS failure, refused, proxy down)."""
+    from urllib3.exceptions import MaxRetryError, NewConnectionError
+    err = MaxRetryError(None, "/x", NewConnectionError(None, "Failed to establish a new connection: [Errno 61] refused"))
+    return requests.exceptions.ProxyError(err) if proxy else requests.ConnectionError(err)
+
+
+def test_real_connection_failures_are_recognised():
+    # Port 9 on this machine is closed: a refused connection and an unreachable proxy, without leaving the computer.
+    for kw in ({}, {"proxies": {"https": "http://127.0.0.1:9"}}):
+        try:
+            requests.get("https://127.0.0.1:9/" if not kw else "https://example.invalid/", timeout=5, **kw)
+        except requests.RequestException as e:
+            assert sources._no_route(e), repr(e)
+        else:
+            pytest.skip("something is listening on port 9")
+    assert not sources._no_route(requests.ConnectionError("('Connection aborted.', RemoteDisconnected())"))
+    assert not sources._no_route(requests.ReadTimeout("read timed out"))
+    assert sources._no_route(requests.exceptions.ConnectTimeout("connect timed out"))
+
+
+def test_unreachable_api_fails_fast_then_is_left_alone(fake_clock, net):
+    url = "https://api.openalex.org/works"
+    site = net({url: [no_route()] * 5 + [(200, b"{}"), no_route(), no_route()]})
+    with pytest.raises(sources.Unreachable, match=r"^can't reach api.openalex.org \(no network\?\)$") as e:
+        sources.http_get(url)
+    assert isinstance(e.value, requests.ConnectionError) and isinstance(e.value, OSError)  # the CLI's OSError catch
+    assert len(site.asked) == 2 and fake_clock["sleeps"] == [sources.QUICK_RETRY]  # one quick retry, no back-off
+    for _ in range(sources.DOWN_AFTER - 1):  # failing again: no more quick retries
+        with pytest.raises(sources.Unreachable):
+            sources.http_get(url)
+    assert len(site.asked) == sources.DOWN_AFTER + 1
+    for _ in range(50):  # down: refused at once, without asking
+        with pytest.raises(sources.Unreachable, match="can't reach api.openalex.org"):
+            sources.http_get(url)
+    assert len(site.asked) == sources.DOWN_AFTER + 1 and fake_clock["now"] < 1002
+    fake_clock["now"] += sources.DOWN_FOR  # later on it is tried again, once
+    with pytest.raises(sources.Unreachable):
+        sources.http_get(url)
+    fake_clock["now"] += sources.DOWN_FOR
+    assert sources.http_get(url).content == b"{}" and sources._fails == {} and sources._down == {}
+    with pytest.raises(sources.Unreachable):  # reached since: a new failure gets its quick retry again
+        sources.http_get(url)
+    assert len(site.asked) == sources.DOWN_AFTER + 5
+
+
+def test_proxy_and_connect_timeout(fake_clock, net):
+    site = net({"https://api.openalex.org/a": no_route(proxy=True),
+                "https://api.semanticscholar.org/b": [requests.exceptions.ConnectTimeout("timed out")] * 2})
+    with pytest.raises(sources.Unreachable, match=r"can't reach api.openalex.org: the proxy isn't answering"):
+        sources.http_get("https://api.openalex.org/a")
+    with pytest.raises(sources.Unreachable):
+        sources.http_get("https://api.semanticscholar.org/b")
+    assert [u for _, u in site.asked].count("https://api.semanticscholar.org/b") == 1  # it already waited 15 s
+
+
+def test_dropped_connections_still_back_off(fake_clock, net):
+    site = net({"https://flaky.example/a": [requests.ConnectionError("Connection aborted."), (200, b"A")]})
+    assert sources.http_get("https://flaky.example/a", wait=3).content == b"A"
+    assert [t for t, u in site.asked if u.endswith("/a")] == [1000.25, 1003.25] and sources._fails == {}
+
+
+def test_unreachable_site_pages_skipped_with_one_warning(fake_clock, net, recwarn):
+    site = net({"https://conf.example/robots.txt": no_route()})
+    got = [sources.fetch_details(f"https://conf.example/p{i}") for i in range(500)]
+    assert got == [("", [])] * 500
+    # Its robots.txt is asked for (once more a second later, the first time) until the host counts as down; no page is
+    # asked for without it.
+    assert [u for _, u in site.asked] == ["https://conf.example/robots.txt"] * (sources.DOWN_AFTER + 1)
+    assert fake_clock["sleeps"].count(sources.QUICK_RETRY) == 1
+    assert "conf.example" not in sources._robots  # read when it can be, not taken as "allow everything"
+    assert len(recwarn) == 1 and str(recwarn[0].message) == ("can't reach conf.example (no network?); its pages are "
+                                                           "skipped for now")
+
+
+# ---------------------------------------------------------------- abstracts: labels and LaTeX
+
+@pytest.mark.parametrize("raw, clean", [
+    ("Abstract: We study x.", "We study x."), ("Abstract. We study x.", "We study x."),
+    ("ABSTRACT We study x.", "We study x."), ("Abstract — We study x.", "We study x."),
+    ("Abstract Meaning Representation (AMR) is", "Abstract Meaning Representation (AMR) is"),  # the word, not a label
+    ("Abstract reasoning matters.", "Abstract reasoning matters."), ("Abstract-level plans.", "Abstract-level plans."),
+    (r"we propose \textbf{P}rompt-based \textbf{L}ogical \textbf{S}emantics", "we propose Prompt-based Logical Semantics"),
+    (r"RemeMo (\underline{Re}lative Ti\underline{me} \underline{Mo}deling)", "RemeMo (Relative Time Modeling)"),
+    (r"an \emph{internal} \textit{chain} of \texttt{ABEL} and \textbf{\textit{both}}",
+     "an internal chain of ABEL and both"),
+    (r"to {\em global optimality} via {\it decision states}", "to global optimality via decision states"),
+    (r"we provide an algorithm \em Monte-Carlo UCB", "we provide an algorithm Monte-Carlo UCB"),  # PMLR lost the braces
+    (r"the ``reasoning'' behind it", "the “reasoning” behind it"), ("``hyper-knowledge\". The", "“hyper-knowledge”. The"),
+    (r"a\textemdash b, a \textemdash b, 1\textendash 2, x, \ldots, z", "a—b, a — b, 1–2, x, …, z"),
+    (r"Code: \url{https://github.com/a/b}. 54.06\% faster, 3.3\\% more \& done", "Code: https://github.com/a/b. "
+                                                                                  "54.06% faster, 3.3% more & done"),
+    (r"as shown \citep{smith2020}. Next", "as shown. Next"),
+    # Math stays as written, and so do commands that aren't text formatting.
+    (r"for $x<y$ and $\textbf{v}$, $$\emph{e}$$, \(\emph{f}\), \alpha and \mathcal{O}(n)",
+     r"for $x<y$ and $\textbf{v}$, $$\emph{e}$$, \(\emph{f}\), \alpha and \mathcal{O}(n)"),
+    (r"\emph{$k$-median} clustering", "$k$-median clustering"),
+    ("No codes here.\nKeep my lines.", "No codes here.\nKeep my lines."), ("``unpaired", "``unpaired"), ("", ""),
+])
+def test_clean_abstract_labels_and_latex(raw, clean):
+    assert sources.clean_abstract(raw) == clean
+
+
+def test_new_listings_get_clean_abstracts():
+    xml = rb"""<collection id="2026.emnlp"><volume id="main"><meta><booktitle>EMNLP</booktitle></meta>
+      <paper id="1"><title>T</title><abstract>We propose \textbf{C}lass-Conditional \textit{Sparse} ``vectors''.</abstract>
+      </paper></volume></collection>"""
+    papers = sources.parse_acl(xml, "EMNLP", 2026)
+    sources.tidy(papers, "EMNLP")
+    assert papers[0].abstract == "We propose Class-Conditional Sparse “vectors”."
+
+
+@pytest.mark.parametrize("element, abstract", [
+    ('<p id="abstract">Abstract: Text here.</p>', "Text here."),
+    ('<div id="abstract"><h4>Abstract</h4>\n<p>Text here.</p></div>', "Text here."),
+    ('<div id="abstract"><b>Abstract</b><p>Text here.</p></div>', "Text here."),  # heading run into the text
+    ('<p id="abstract">Abstract Meaning Representation (AMR) is \\emph{neat}.</p>',
+     "Abstract Meaning Representation (AMR) is neat."),
+])
+def test_paper_page_abstracts(monkeypatch, element, abstract):
+    monkeypatch.setattr(sources, "_text", lambda url, missing_ok=False: f"<html><body>{element}</body></html>")
+    assert sources.fetch_details("https://neurips.cc/virtual/2026/poster/1")[0] == abstract
+
+
+# ---------------------------------------------------------------- EMNLP 2026 DOIs
+
+def test_acl_2026_dois_kept_as_published():
+    # Trimmed from the ACL Anthology's 2026.emnlp.xml: from 2026 its DOIs have no "v1/" (10.18653/2026.emnlp-main.1).
+    xml = b"""<?xml version='1.0' encoding='UTF-8'?>
+<collection id="2026.emnlp">
+  <volume id="main" type="proceedings" ingest-date="2026-10-21">
+    <meta>
+      <booktitle>Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing</booktitle>
+      <doi>10.18653/2026.emnlp-main</doi>
+    </meta>
+    <paper id="1">
+      <title><fixed-case>D</fixed-case>eep<fixed-case>SEA</fixed-case>: A Multilingual Evaluation Benchmark for <fixed-case>S</fixed-case>outheast <fixed-case>A</fixed-case>sia</title>
+      <author id="jiuzhou-han"><first>Jiuzhou</first><last>Han</last></author>
+      <doi>10.18653/2026.emnlp-main.1</doi>
+    </paper>
+  </volume>
+</collection>"""
+    (p,) = sources.parse_acl(xml, "EMNLP", 2026)
+    assert (p.title, p.doi, p.url) == ("DeepSEA: A Multilingual Evaluation Benchmark for Southeast Asia",
+                                       "10.18653/2026.emnlp-main.1", "https://aclanthology.org/2026.emnlp-main.1/")
+
+
+# ---------------------------------------------------------------- the conference site's own event lists
+
+def menu(year, items):
+    """A virtual-site page's menu (trimmed from neurips.cc and icml.cc): (path, label) links."""
+    links = "".join(f'<li class="dropdown-item  pe-2" ><a class="nav-link p-1"  href="{path}">\n'
+                    f'<span >\n {label}\n </span>\n</a></li>' for path, label in items)
+    return f'<html><body><nav><ul class="dropdown-menu">{links}</ul></nav></body></html>'
+
+
+def event_card(eid, kind, title, path="poster"):
+    """A card on an event list page, trimmed from neurips.cc/virtual/2026/loc/sydney/events/spotlights-2026."""
+    return (f'<div class="event-card touchup-date"\n id="event-{eid}"\n data-event-type="{kind}"\n'
+            f' data-event-title="{title.lower()}"\n data-event-id="{eid}">\n'
+            f'<div class="card-bookmark">\n</div>\n<span class="event-type-badge">{kind}</span>\n'
+            f'<h3 class="event-title">\n <a href="/virtual/2026/{path}/{eid}">{title}</a>\n </h3>\n'
+            f'<div class="event-speakers">\n Ann Lee ⋅ Bo Wu\n </div>\n'
+            f'<div class="event-abstract"><div class="abstract-text" id="abstract-{eid}">Text</div></div></div>')
+
+
+def event_page(*cards):
+    return f'<div class="grid-displaycards" id="events-container">{"".join(cards)}</div>'
+
+
+def test_parse_event_list():
+    page = event_page(event_card("154572", "Poster", "The End Justifies the Mean"),
+                      event_card("169436", "", "Spotlight Talk: Treating the Symptom", "workshop"),
+                      event_card("9", "Oral", "An Oral &amp; More"))
+    assert sources.parse_event_list(page) == ["The End Justifies the Mean", "An Oral & More"]  # talks left out
+    assert sources.parse_event_list("") == []
+
+
+NEURIPS_2026 = "https://neurips.cc/virtual/2026/"
+
+
+def neurips_2026_site():
+    """neurips.cc for 2026: a landing page for three cities, each with its own lists of spotlights and E&D papers."""
+    city = menu(2026, [("/virtual/2026/loc/sydney/events/oral", "Orals"),
+                       ("/virtual/2026/loc/sydney/events/spotlights-2026", "Spotlights"),
+                       ("/virtual/2026/loc/sydney/events/evaluations-datasets-2026", "Evaluations &amp; Datasets"),
+                       ("/virtual/2026/loc/sydney/events/position-papers-2026", "Position Papers")])
+    landing = ('<a href="/virtual/2026/loc/sydney/index.html">Sydney</a><a href="/virtual/2026/loc/atlanta/index.html">'
+               'Atlanta</a><a href="/virtual/2026/loc/paris/index.html">Paris</a>')
+    return {
+        NEURIPS_2026 + "index.html": landing, NEURIPS_2026 + "loc/sydney/index.html": city,
+        NEURIPS_2026 + "loc/sydney/events/spotlights-2026": event_page(
+            event_card("1", "Poster", "Spot A"), event_card("2", "Poster", "Talk"),
+            event_card("3", "", "Spotlight Talk: Spot A", "workshop")),
+        NEURIPS_2026 + "loc/atlanta/events/spotlights-2026": event_page(event_card("4", "Poster", "Spot B")),
+        NEURIPS_2026 + "loc/paris/events/spotlights-2026": "",  # missing: nothing from there
+        NEURIPS_2026 + "loc/sydney/events/evaluations-datasets-2026": event_page(
+            event_card("5", "Poster", "Bench A"), event_card("6", "Oral", "Talk")),
+        NEURIPS_2026 + "loc/atlanta/events/evaluations-datasets-2026": event_page(event_card("7", "Poster", "Bench B")),
+        NEURIPS_2026 + "loc/paris/events/evaluations-datasets-2026": "",
+        "https://neurips.cc/Conferences/2026/Schedule?type=Oral": card("8", "Oral", "Talk", "A B"),
+        "https://neurips.cc/Conferences/2026/Schedule?type=Spotlight": "",
+        "https://neurips.cc/Conferences/2026/Schedule?type=Poster": "".join(
+            card(str(i), "Poster", t, "C D") for i, t in enumerate(["Talk", "Spot A", "Spot B", "Bench A", "Bench B",
+                                                                    "Plain"], 10)),
+    }
+
+
+@pytest.fixture
+def site(monkeypatch):
+    """Serve pages from a dict (missing ones as 404s: ""), recording what was asked for."""
+    monkeypatch.setattr(sources, "_menus", {})
+    monkeypatch.setattr(sources, "_pages", {})
+    asked = []
+
+    def install(pages):
+        def text(url, missing_ok=False, ttl=600):
+            asked.append(url)
+            return pages.get(url, "")
+        monkeypatch.setattr(sources, "_text", text)
+        monkeypatch.setattr(sources, "_cached_text", text)
+        return asked
+    return install
+
+
+def test_spotlights_from_the_sites_lists(site):
+    asked = site(neurips_2026_site())
+    got = sources.presentations("NeurIPS", 2026)
+    assert got == {"talk": "oral", "spota": "spotlight", "spotb": "spotlight", "bencha": "poster", "benchb": "poster",
+                   "plain": "poster"}  # an oral on the spotlight list stays an oral; the talk's title isn't a paper's
+    assert sorted(sources.event_lists("NeurIPS", 2026)) == sorted(
+        [(label, f"{NEURIPS_2026}loc/{c}/events/{slug}") for label, slug in
+         [("Orals", "oral"), ("Spotlights", "spotlights-2026"), ("Evaluations & Datasets", "evaluations-datasets-2026"),
+          ("Position Papers", "position-papers-2026")] for c in ("sydney", "atlanta", "paris")])
+    assert asked.count(NEURIPS_2026 + "index.html") == 1  # the menu is read once and remembered
+    assert not any("evaluations" in u for u in asked)  # presentations() reads only the spotlight lists
+
+
+def test_tracks_from_the_sites_lists(site, monkeypatch):
+    site(neurips_2026_site())
+    assert sources.list_tracks("NeurIPS", 2026) == {"bencha": "evaluations and datasets", "talk": "evaluations and datasets",
+                                                    "benchb": "evaluations and datasets"}
+    monkeypatch.setattr(sources, "neurips", lambda y: [])  # no proceedings yet: the schedule is the listing
+    year = date.today().year
+    pages = {k.replace("2026", str(year)): v.replace("2026", str(year)) for k, v in neurips_2026_site().items()}
+    site(pages)
+    papers = {p.title: p.track for p in sources._listing("NeurIPS", year)}
+    assert papers == {"Talk": "evaluations and datasets", "Spot A": "main", "Spot B": "main",
+                      "Bench A": "evaluations and datasets", "Bench B": "evaluations and datasets", "Plain": "main"}
+
+
+def test_site_lists_not_read_when_the_schedule_marks_spotlights(site):
+    asked = site({"https://icml.cc/Conferences/2025/Schedule?type=Poster": card("1", "Spotlight Poster", "Spot", "A B")
+                  + card("2", "Poster", "Plain", "C D")})
+    assert sources.presentations("ICML", 2025) == {"spot": "spotlight", "plain": "poster"}
+    assert not any("/virtual/" in u for u in asked)
+
+
+def test_single_city_site_and_no_lists(site):
+    # icml.cc 2026 lists "Spotlight Posters" (no cities); iclr.cc 2025 and 2026 list no spotlights at all.
+    icml = "https://icml.cc/virtual/2026/"
+    site({icml + "index.html": menu(2026, [("/virtual/2026/events/oral", "Orals"),
+                                           ("/virtual/2026/events/2026SpotlightPosters", "Spotlight Posters"),
+                                           ("/virtual/2026/events/2026-position-papers", "Position Paper Posters")]),
+          icml + "events/2026SpotlightPosters": event_page(event_card("1", "Poster", "Spot")),
+          "https://icml.cc/Conferences/2026/Schedule?type=Oral": card("2", "Oral", "Talk", "A B"),
+          "https://icml.cc/Conferences/2026/Schedule?type=Poster": card("3", "Poster", "Spot", "C D")
+          + card("4", "Poster", "Talk", "A B") + card("5", "Poster", "Plain", "E F")})
+    assert sources.presentations("ICML", 2026) == {"talk": "oral", "spot": "spotlight", "plain": "poster"}
+    assert sources.list_tracks("ICML", 2026) == {}
+    site({"https://iclr.cc/virtual/2025/index.html": menu(2025, [("/virtual/2025/events/oral", "Orals"),
+                                                                 ("/virtual/2025/events/BlogTrack-2025", "Blog Track")]),
+          "https://iclr.cc/Conferences/2025/Schedule?type=Oral": card("2", "Oral", "Talk", "A B"),
+          "https://iclr.cc/Conferences/2025/Schedule?type=Poster": card("4", "Poster", "Talk", "A B")
+          + card("5", "Poster", "Plain", "E F")})
+    assert sources.presentations("ICLR", 2025) == {"talk": "oral", "plain": "poster"}
+
+
+def test_a_blip_reading_robots_txt_is_retried_once(fake_clock, net):
+    site = net({"https://conf.example/robots.txt": [no_route(), (200, b"User-agent: *\nDisallow: /static\n")],
+                "https://conf.example/a": (200, b"A")})
+    assert sources.http_get("https://conf.example/a").content == b"A"
+    assert [u for _, u in site.asked] == ["https://conf.example/robots.txt"] * 2 + ["https://conf.example/a"]
+    with pytest.raises(sources.Disallowed):  # read, not taken as "allow everything"
+        sources.http_get("https://conf.example/static/x")

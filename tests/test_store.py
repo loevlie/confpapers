@@ -10,7 +10,7 @@ import pytest
 from confpapers import export, sources, store as store_mod
 from confpapers.sources import Paper
 from confpapers.store import Store
-from confpapers.text import fts_query, name_matches, name_tokens, split_name, split_query
+from confpapers.text import clean_abstract, fts_query, name_matches, name_tokens, plain_letters, split_name, split_query
 
 PAPERS = [  # (title, authors, abstract, track)
     ("Diffusion Models Beat GANs", ["Prafulla Dhariwal", "Alex Nichol"], "Image synthesis with diffusion.", "main"),
@@ -65,6 +65,111 @@ def test_author_matching(store):
     assert len(store.search(author="Ross Girshick", venues="ICML", years=2024)) == 1  # middle initial skipped
     assert store.search(author="Alex Dhariwal") == []  # the two names belong to different people
     assert store.search(author="Kaiming Zhang") == []
+
+
+def test_several_authors_means_all_of_them(store):
+    q = dict(venues="ICML", years=2024)
+    assert [p.title for p in store.search(author=["Kaiming He", "Xiangyu Zhang"], **q)] == ["Deep Residual Learning"]
+    assert [p.title for p in store.search(author=["xinlei chen", "K. He"], **q)] == [
+        "Masked Autoencoders Are Scalable Vision Learners"]  # each name matched the way a single one is
+    assert store.search(author=["Kaiming He", "Alex Nichol"]) == []  # never on the same paper
+    assert store.count(author=["Kaiming He", "Xiangyu Zhang"]) == 4  # 1 paper x 4 venue-years
+    assert store.trend(author=["Kaiming He", "Xiangyu Zhang"], years=2024) == [("ICML", 2024, 1, 5),
+                                                                               ("CVPR", 2024, 1, 5)]
+    assert store.count(author=["Kaiming He", "K. He"]) == 8  # two names for one person: that person's papers
+    assert store.count(author=["Kaiming He", ""]) == store.count(author="Kaiming He") == 8  # blank names are ignored
+    assert store.count(author=[]) == store.count() == 20
+    assert len(store_mod.papers(author=("Kaiming He", "Xinlei Chen"), store=store)) == 4
+
+
+TITLES = {  # (venue, year): [(title, abstract)]. The famous papers have no abstract stored, as in NeurIPS, and many
+    # authors; then bm25 alone ranks them below the newer papers that borrow their titles, as it did on the real store.
+    ("NeurIPS", 2014): [("Generative Adversarial Nets", "")],
+    ("NeurIPS", 2017): [("Attention is All you Need", "")],
+    ("NeurIPS", 2020): [("Denoising Diffusion Probabilistic Models", "")],
+    ("ICML", 2023): [("Consistency Models", "")],
+    ("ICLR", 2026): [
+        ("Attention Is All You Need for KV Cache in Diffusion LLMs", "Is attention all you need? Attention is all "
+         "you need for the cache, if you need it: attention is all."),
+        ("Tensor Product Attention Is All You Need", "Attention is all you need, and all you need is attention."),
+        ("Multi-Bridge Denoising Diffusion Probabilistic Models", "Denoising diffusion probabilistic models, or "
+         "diffusion models, are probabilistic models for denoising."),
+        ("Improved Techniques for Training Consistency Models", "Consistency models are models with consistency."),
+        ("Consistency Models Made Easy", "Training consistency models made easy: consistency models, models."),
+        ("SCoT: Unifying Consistency Models and Rectified Flows", "Consistency models meet flows."),
+        ("Triple Generative Adversarial Nets", "Generative adversarial nets (GANs) are generative nets."),
+        ("Dual Discriminator Generative Adversarial Nets", "Adversarial nets, generative adversarial nets."),
+    ],
+}
+
+
+@pytest.fixture
+def famous(tmp_path, monkeypatch):
+    many = [f"Author{i} Person{i}" for i in range(12)]
+    monkeypatch.setattr(sources, "fetch", lambda v, y: [
+        Paper(v, y, t, ["A. Author"] if ab else many, ab, id=f"{v}-{y}/{i}") for i, (t, ab) in enumerate(TITLES[v, y])])
+    s = Store(tmp_path / "f.db")
+    for v, y in TITLES:
+        s.sync(v, y)
+    return s
+
+
+@pytest.mark.parametrize("title", ["Attention Is All You Need", "Denoising Diffusion Probabilistic Models",
+                                   "Consistency Models", "Generative Adversarial Nets"])
+def test_exact_title_comes_first(famous, title):
+    import confpapers
+    for query in (title, f'"{title}"', f'"{title}" -video', title.lower()):
+        for title_only in (False, True):
+            first = famous.search(query, title_only=title_only)[0]
+            assert first.title.lower() == title.lower(), (query, title_only)
+        assert confpapers.papers(query=query, store=famous)[0].title.lower() == title.lower()  # the Python API
+
+
+def test_titles_starting_with_the_phrase_come_next(famous):
+    got = [p.title for p in famous.search('"Consistency Models"')]
+    assert got[:2] == ["Consistency Models", "Consistency Models Made Easy"] and len(got) == 4
+    got = [p.title for p in famous.search('"Attention Is All You Need"', title_only=True)]
+    assert got == ["Attention is All you Need", "Attention Is All You Need for KV Cache in Diffusion LLMs",
+                   "Tensor Product Attention Is All You Need"]
+    # Without that paper in scope, or with another sort, nothing changes.
+    assert famous._title_first('"Consistency Models"', ["ICLR"], [], [], []) == ([], [])
+    assert famous._title_first("consistency", [], [], [], []) == ([], [])
+    years = [p.year for p in famous.search('"Consistency Models"', sort="oldest")]
+    assert years == sorted(years)
+
+
+def test_ligatures_and_math_letters_are_stored_plain(tmp_path, monkeypatch):
+    from confpapers import display
+    monkeypatch.setattr(sources, "fetch", lambda v, y: [
+        Paper(v, y, "InfinityStar: Uniﬁed Spacetime Modeling", ["Geoﬀrey Wolfer"], "Abstract: We study ℓ1-regularized "
+              "ﬁne-tuning of 𝑁 models in O(n²) time with TrueSkill™ and ＧＰＵ kernels.", id=f"{v}-{y}/0"),
+        Paper(v, y, "Abstractive Summarization", ["B"], "Abstract reasoning helps summaries.", id=f"{v}-{y}/1")])
+    s = Store(tmp_path / "p.db")
+    s.sync("NeurIPS", 2025)
+    q, p = s.search(sort="title")
+    assert p.title == "InfinityStar: Unified Spacetime Modeling" and p.authors == ["Geoffrey Wolfer"]
+    assert p.abstract == ("We study l1-regularized fine-tuning of N models in O(n²) time with TrueSkill™ and GPU "
+                          "kernels.")
+    assert q.abstract == "Abstract reasoning helps summaries."  # the word, not a label
+    for query in ("unified spacetime", "Uniﬁed", "fine-tuning", "l1", "TrueSkill", "GPU", '"N models"'):
+        assert s.search(query) == [p], query
+    assert s.search(author="Geoffrey Wolfer") == [p] == s.search(author="Geoﬀrey")
+    assert s.search("abstract") == [q]
+    hl = display.highlighter("unified")  # highlights fall on the stored text, as shown
+    assert [p.title[a:b] for a, b in display._marks(p.title, hl)] == ["Unified"]
+
+
+def test_plain_letters_and_abstract_labels():
+    assert plain_letters("Uniﬁed ﬂow, Geoﬀrey") == "Unified flow, Geoffrey"
+    assert plain_letters("ℓ1 and ℓ₂, Best-of-𝑁, ＡＩ, µP, ϵ") == "l1 and l₂, Best-of-N, AI, μP, ε"
+    for kept in ("O(n²) xₜ ①", "TrueSkill™ 37℃ ½", "Schrödinger’s café", "", None, "plain"):
+        assert plain_letters(kept) == kept
+    for text, clean in [("Abstract: We x.", "We x."), ("ABSTRACT. We x.", "We x."), ("Abstract—We x.", "We x."),
+                        (" abstract - We x.", "We x."), ("ABSTRACT We x.", "We x."), ("Abstract-- We x.", "We x."),
+                        ("Abstract-level reasoning.", "Abstract-level reasoning."),
+                        ("Abstractive summaries.", "Abstractive summaries."), ("", ""), (None, None),
+                        ("Abstract reasoning.", "Abstract reasoning.")]:
+        assert clean_abstract(text) == clean, text
 
 
 def test_exclude_sort_offset_count(store):
@@ -268,6 +373,25 @@ def test_migration_from_first_version(tmp_path):
     assert s.db.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)").fetchall() == []
 
 
+def test_migration_makes_letters_plain_and_drops_abstract_labels(tmp_path):
+    _v0_store(tmp_path / "old.db")
+    db = sqlite3.connect(tmp_path / "old.db")
+    db.executemany("INSERT INTO papers(id, venue, year, title, authors, abstract) VALUES (?, 'ICLR', 2014, ?, ?, ?)", [
+        ("a", "Uniﬁed Models", '["Geoﬀrey Wolfer"]', "Abstract: We unify."),
+        ("b", "Abstract Reasoning", '["B"]', "Abstractive models of O(n²)."),
+        ("c", "Plain", '["C"]', None)])
+    db.commit()
+    db.close()
+    s = Store(tmp_path / "old.db")
+    got = {r[0]: r[1:] for r in s.db.execute("SELECT id, title, authors, abstract FROM papers")}
+    assert got["a"] == ("Unified Models", '["Geoffrey Wolfer"]', "We unify.")
+    assert got["b"] == ("Abstract Reasoning", '["B"]', "Abstractive models of O(n²).")  # left as it was
+    assert got["c"] == ("Plain", '["C"]', None) and got["ICML-2024/x"] == ("Old Paper: Kept", '["Ann Lee"]', "old text")
+    assert [p.id for p in s.search("unified")] == ["a"] and [p.id for p in s.search(author="Geoffrey Wolfer")] == ["a"]
+    assert [p.id for p in s.search("abstract")] == ["b"]  # the label is out of the index too
+    assert s.db.execute("INSERT INTO fts(fts, rank) VALUES('integrity-check', 1)").fetchall() == []
+
+
 def test_new_paper_fields_get_columns(tmp_path, monkeypatch):
     _v0_store(tmp_path / "old.db")
 
@@ -372,9 +496,9 @@ def test_bibtex_keys_and_escaping():
     b = Paper("ICML", 2024, "Learning Other Things", ["Ann Lee"], id="ICML-2024/a")
     c = Paper("NeurIPS", 2024, r"Towards {Oddities} $\alpha$ 50% C:\path ~ & under_score \$5", ["Bo Wu Jr."], id="n")
     bib = export.as_bibtex([a, b, c])
-    assert "@inproceedings{lee2024learningb," in bib and "@inproceedings{lee2024learning," in bib
+    assert "@inproceedings{lee2024learningthings," in bib and "@inproceedings{lee2024learningother," in bib
     assert export._bib_keys([a, b]) == export._bib_keys([b, a])[::-1]  # a paper's key doesn't depend on order
-    assert "@inproceedings{wu2024towards," in bib  # not "jr2024towards"
+    assert "@inproceedings{wu2024oddities," in bib  # not "jr2024...", and not the filler word "towards"
     assert (r"title = {{Towards {Oddities} $\alpha$ 50\% C:\textbackslash{}path \textasciitilde{} \& under\_score \$5}}"
             in bib)
     assert "booktitle = {Proceedings of the 41st International Conference on Machine Learning}" in bib

@@ -415,9 +415,12 @@ def test_serve_warns_when_the_whole_network_can_reach_it(store, monkeypatch, cap
     def stop(*a, **kw):
         raise KeyboardInterrupt
     monkeypatch.setattr(httpd, "serve_forever", stop)
-    monkeypatch.setattr(web, "make_server", lambda host, port, store: httpd)
+    monkeypatch.setattr(web, "make_server", lambda host, port, store, **kw: httpd)
     web.serve("127.0.0.1" if loopback else "0.0.0.0", 0, store, open_browser=False)
     err = capsys.readouterr().err.splitlines()
     assert err[-1].startswith("Browsing ")
     assert (len(err) == 2 and err[0].startswith("warning: listening on 0.0.0.0: anyone on your network")) is warned
     assert len(err) == (2 if warned else 1)
+    if warned:  # Zotero and wikis are off then: the warning says where they work
+        assert "can open this page and press its Fetch abstracts button" in err[0]
+        assert err[0].endswith("keeps it to this computer, where the page can also add papers to Zotero and wikis")

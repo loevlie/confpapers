@@ -150,3 +150,62 @@ def test_headline_and_cards_share_one_precision():
             ("ICLR", 2025, 0, 3703), ("ICLR", 2026, 2, 5351)]
     words = texts(plot.trend_svg(rows, "tfm"))
     assert "0.09%" in words and "0.14%" in words and "0.090%" not in words
+
+
+def test_a_topic_that_boomed_and_faded_is_falling():
+    """The headline compared the last year with the first, so 13.2% -> 0.6% got a rocket and "up from"."""
+    rows = [("NeurIPS", 2005, 25, 189), ("NeurIPS", 2010, 30, 292), ("NeurIPS", 2015, 20, 403),
+            ("NeurIPS", 2020, 25, 1898), ("NeurIPS", 2024, 27, 4494)]
+    words = texts(plot.trend_svg(rows, "kernels"))
+    assert "📉" in words and "down from 13.2% in 2005" in words and "🚀" not in words and "up from" not in words
+    rose_and_fell = [("ICML", 2014, 1, 1000), ("ICML", 2018, 100, 1000), ("ICML", 2024, 20, 1000)]  # 0.1 -> 10 -> 2
+    words = texts(plot.trend_svg(rose_and_fell, "gans"))
+    assert "📉" in words and "down from 10.0% in 2018" in words and "🚀" not in words
+
+
+def test_a_small_dip_after_the_peak_is_still_growth():
+    rows = [("ICML", 2020, 10, 1000), ("ICML", 2022, 50, 1000), ("ICML", 2024, 45, 1000)]  # 1% -> 5% -> 4.5%
+    emoji, big, sub = plot._headline([2020, 2022, 2024], {2020: (10, 1000), 2022: (50, 1000), 2024: (45, 1000)}, True)
+    assert (emoji, big, sub) == ("🚀", "4.5%", "of papers in 2024 · peak 5.0% in 2022")
+    assert plot._headline([2020, 2024], {2020: (10, 1000), 2024: (11, 1000)}, True)[0] == "✨"
+    assert plot._headline([2020, 2024], {2020: (10, 1000), 2024: (8, 1000)}, True) == (
+        "📉", "0.8%", "of papers in 2024 · down from 1.0% in 2020")
+    assert "📉" not in texts(plot.trend_svg(rows, "x"))
+
+
+def test_a_few_papers_are_never_zero_percent():
+    rows = [("NeurIPS", 2005, 25, 189), ("NeurIPS", 2024, 16, 40000), ("ICML", 2024, 0, 3000)]
+    share, count = texts(plot.trend_svg(rows, "kernels")), texts(plot.trend_svg(rows, "kernels", metric="count"))
+    assert "NeurIPS 2024: <0.1% — 16 of 40,000 papers" in share and "<0.1% of papers in 2024" in share
+    assert "<0.1% of 2024 papers" in count and "0.0% — 16" not in share + count
+    assert "ICML 2024: 0.0% — 0 of 3,000 papers" in share  # none is 0.0%
+    assert "16 <span>&lt;0.1%</span>" in plot.trend_html(rows, "kernels")
+    assert plot._fmt(0.04, True, dec=1) == "<0.1%" and plot._fmt(0.004, True, dec=2) == "<0.01%"
+    assert plot._fmt(0.0, True, dec=1) == "0.0%" and plot._fmt(0.06, True, dec=1) == "0.1%"
+
+
+def test_labels_have_room():
+    rows = [("ICML", y, 3 if y < 2000 else 1, 100 if y == 2026 else 1000) for y in range(1995, 2027)]
+    svg = plot.trend_svg(rows, "svm")
+    years = re.findall(r'text-anchor="middle" fill="[^"]+">(\d{4})</text>', svg)
+    assert years[-2:] == ["2022", "2026"]  # not 2025 jammed against 2026
+    assert '1 paper in 2026' not in texts(svg) and '"start"' not in svg
+    falling = plot.trend_svg([("ICML", 2013, 8, 1000), ("NeurIPS", 2013, 0, 10), ("ICML", 2026, 1, 9000),
+                              ("NeurIPS", 2026, 0, 9000)], "svm")
+    assert "1 paper in 2026" in texts(falling) and "1 papers" not in texts(falling)
+    assert re.search(r'text-anchor="start" fill="[^"]+">peak · 0.79%', falling)  # beside a first-year peak
+
+
+def test_png_asks_chrome_for_a_complete_frame(tmp_path, monkeypatch):
+    from pathlib import Path
+    cmds = []
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        out = next(c for c in cmd if c.startswith("--screenshot=")).split("=", 1)[1]
+        Path(out).write_bytes(b"\x89PNG")
+    monkeypatch.setattr(plot, "_chrome", lambda: "/usr/bin/chromium")
+    monkeypatch.setattr(plot.subprocess, "run", run)
+    plot.save_trend(ROWS, tmp_path / "t.png", "x")
+    assert (tmp_path / "t.png").read_bytes() == b"\x89PNG"
+    assert "--run-all-compositor-stages-before-draw" in cmds[0] and "--headless=new" in cmds[0]

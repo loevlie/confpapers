@@ -108,8 +108,8 @@ def export_papers() -> list[Paper]:
     out = [Paper("ICML", 2022, f"Transformers for Problem {i}", [f"Author {i}", "Shared Person"],
                  f"Transformers solve problem {i}.\nSecond line.", url=f"https://proceedings.mlr.press/{i}",
                  id=f"icml22-{i:02d}") for i in range(7)]
-    # Same BibTeX key (lee2023learning) in different chunks; the one listed later has the smaller id, so it keeps
-    # the plain key and the earlier one becomes lee2023learningb, as export._bib_keys does for the whole list.
+    # Same BibTeX key (lee2023learning) in different chunks: each paper lengthens its own key with its next title
+    # word, as export does for the whole list, so the keys stay unique however the stream is chunked.
     out += [Paper("ICLR", 2023, "Learning Things", ["Ann Lee"], "Things are learned.", id="z-iclr23"),
             Paper("NeurIPS", 2023, "Learning Stuff", ["Bo Lee", "Ann Lee"], "Stuff is learned.", id="a-nips23"),
             Paper("NeurIPS", 2023, "Learning More", ["Cy Lee"], "More.", id="m-nips23")]
@@ -164,7 +164,7 @@ def test_streamed_bibtex_keys_stay_unique(server, monkeypatch):
     monkeypatch.setattr(web, "EXPORT_CHUNK", 1)
     keys = [line.split("{")[1].rstrip(",") for line in get(server, "/export?fmt=bibtex")[2].decode().splitlines()
             if line.startswith("@")]
-    assert len(keys) == len(set(keys)) == 11 and {"lee2023learning", "lee2023learningb", "lee2023learningc"} <= set(keys)
+    assert len(keys) == len(set(keys)) == 11 and {"lee2023learningthings", "lee2023learningstuff", "lee2023learningmore"} <= set(keys)
 
 
 def test_export_over_http10_and_from_similar(server, ex_store, monkeypatch):

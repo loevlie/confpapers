@@ -156,6 +156,21 @@ def paper_links(p, search: bool = True) -> list[tuple[str, str]]:
     return [(label, url) for label, url, _ in _links(p, search)]
 
 
+def records(papers) -> list[dict]:
+    """Papers as the JSON exports write them (export.record): export's fields, then doi, cite_key, code and
+    has_abstract."""
+    from .export import _fields, _safe, record
+    ps = _safe(list(papers))
+    fields = _fields(ps)
+    return [record(p, fields) for p in ps]
+
+
+def records_json(papers, lines: bool = False) -> str:
+    """export.as_json, or export.as_jsonl (one record per line) with lines=True."""
+    from .export import as_json, as_jsonl
+    return (as_jsonl if lines else as_json)(list(papers))
+
+
 # ---------------------------------------------------------------- shared formatting
 
 # Badge colors as xterm-256 indexes, with the same color in hex for HTML. White text reads on all of them.
@@ -220,9 +235,14 @@ def join_names(parts: list[str], shown: list[str | None]) -> str:
     return "".join((" " if shown[j - 1] is None else ", ") * (j > 0) + x for j, x in enumerate(parts))
 
 
-def _author_hits(authors, author_query: str) -> set[int]:
-    tokens = name_tokens(author_query)
-    return {i for i, a in enumerate(authors or []) if tokens and name_matches(tokens, a)} if tokens else set()
+def _author_hits(authors, author_query) -> set[int]:
+    """Positions of the authors matching author_query: one name, or a list of names (any of them)."""
+    queries = [author_query] if isinstance(author_query, str) else list(author_query or ())
+    hits = set()
+    for q in queries:
+        if tokens := name_tokens(q):
+            hits |= {i for i, a in enumerate(authors or []) if name_matches(tokens, a)}
+    return hits
 
 
 def summary(papers) -> str:
@@ -816,6 +836,7 @@ class Results(list):
     >>> ps.show()                       # cards in the terminal, with links
     >>> ps.save("diffusion.html")       # or .bib, .csv, .md, .json, .ris ...
     >>> ps.to_df()                      # pandas
+    >>> ps.not_in("refs.bib").append_to("refs.bib"); ps.to_zotero("Reading")
     """
 
     def __init__(self, papers=(), query: str = "", author: str = ""):
@@ -871,8 +892,8 @@ class Results(list):
         return as_csv(self)
 
     def to_json(self) -> str:
-        from .export import as_json
-        return as_json(self)
+        """A JSON array of records() (export's fields plus doi, cite_key, code and has_abstract)."""
+        return records_json(self)
 
     def to_markdown(self) -> str:
         from .export import as_md
@@ -891,5 +912,31 @@ class Results(list):
         fmt = fmt or EXTENSIONS.get(path.suffix.lower())
         if fmt not in FORMATS:
             raise ValueError(f"can't tell the format from {path.name!r}; pass fmt= one of {', '.join(FORMATS)}")
-        path.write_text(format_papers(fmt, self, self.query, self.author), encoding="utf-8")
+        text = records_json(self, fmt == "jsonl") if fmt in ("json", "jsonl") else \
+            format_papers(fmt, self, self.query, self.author)
+        path.write_text(text, encoding="utf-8")
         return path
+
+    def not_in(self, bib) -> Results:
+        """The papers a .bib file doesn't have yet: none of its entries has the same DOI, title or link."""
+        from .refs import missing, read_bib
+        return Results(missing(self, read_bib(bib)), self.query, self.author)
+
+    def append_to(self, bib) -> Results:
+        """Add the papers a .bib file doesn't have yet (see not_in) at its end, under keys it doesn't use; the
+        rest of the file is kept byte for byte, and it is created if it doesn't exist. Returns the papers added."""
+        from .refs import append_bib
+        return Results(append_bib(bib, self)[0], self.query, self.author)
+
+    def not_in_zotero(self, **kw) -> Results:
+        """The papers your Zotero library doesn't have yet (read through Zotero 7's local API, or zotero.org with
+        ZOTERO_API_KEY or api_key=)."""
+        from .zotero import missing
+        return Results(missing(self, **kw), self.query, self.author)
+
+    def to_zotero(self, collection: str | None = None, **kw):
+        """Save the papers to Zotero: to the running Zotero app (into collection, a name or "Parent/Child",
+        else the collection selected there), or to zotero.org when ZOTERO_API_KEY or api_key= is set. Returns
+        zotero.Saved: count, where, and failed [(paper, why)]. Raises zotero.ZoteroError saying what to fix."""
+        from .zotero import save
+        return save(self, collection, **kw)

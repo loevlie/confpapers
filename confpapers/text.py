@@ -35,6 +35,70 @@ def norm_title(s: str) -> str:
     return key or squash(s)
 
 
+# Compatibility forms that are the same letters in another shape: ligatures (ﬁ), font variants (ℓ, 𝑁), full and
+# half width forms (Ａ) and Arabic positional forms. Superscripts, subscripts and circled digits aren't among them.
+_PLAIN_TAGS = {"<compat>", "<font>", "<wide>", "<narrow>", "<initial>", "<medial>", "<final>", "<isolated>"}
+
+
+@functools.lru_cache(maxsize=4096)
+def _plain_char(c: str) -> str:
+    plain = unicodedata.normalize("NFKC", c)
+    return plain if plain.isalnum() and unicodedata.decomposition(c).split(" ")[0] in _PLAIN_TAGS else c
+
+
+def plain_letters(s):
+    """Letters and digits written as a ligature, in a math font or full width, as the plain ones: 'Uniﬁed' ->
+    'Unified', 'ℓ1' -> 'l1', 'Best-of-𝑁' -> 'Best-of-N'. Only letters and digits become letters and digits, so words
+    split where they did before; superscripts, subscripts and symbols (n², xₜ, ™) are kept as they are."""
+    if not s or s.isascii() or unicodedata.is_normalized("NFKC", s):
+        return s
+    return re.sub(r"[^\x00-\x7f]", lambda m: _plain_char(m[0]), s)
+
+
+_ABSTRACT_LABEL = re.compile(r"\s*(?:(?i:abstract)\s*(?:[:.—–]|-+\s)|ABSTRACT\s)\s*")
+
+
+# Math, which is left as written: $...$, $$...$$, \(...\), \[...\].
+_MATH_SPAN = re.compile(r"\$\$.+?\$\$|(?<!\\)\$[^$]+?(?<!\\)\$|\\\(.+?\\\)|\\\[.+?\\\]", re.S)
+_STYLED = re.compile(r"\\(?:emph|text(?:it|bf|sc|tt|rm|sf|sl|up|md|normal)|underline|mbox|url)\s*\{([^{}]*)\}")
+_FONT = re.compile(r"\{\\(?:em|it|bf|sc|tt|rm|sf|sl)(?![A-Za-z])\s*([^{}]*)\}|\\(?:em|it|bf|sc|tt|rm|sf|sl)(?![A-Za-z])\s*")
+_CITE = re.compile(r"\s*\\cite[pt]?\*?\{[^{}]*\}")
+_TEX_SYMBOLS = {"textemdash": "—", "textendash": "–", "textquoteleft": "‘", "textquoteright": "’",
+                "textquotedblleft": "“", "textquotedblright": "”", "textellipsis": "…", "ldots": "…", "dots": "…",
+                "textbullet": "•", "textdegree": "°", "texttimes": "×", "textasciitilde": "~"}
+_TEX_SYMBOL = re.compile(r"(\s?)\\(" + "|".join(_TEX_SYMBOLS) + r")(?![A-Za-z])(\{\})?(\s*)")
+
+
+def _symbol(m: re.Match) -> str:
+    # TeX eats the spaces after a command word; keep one if there was one before it ("a \textemdash b": "a — b").
+    return m[1] + _TEX_SYMBOLS[m[2]] + (m[4] if m[3] else " " if m[1] and m[4] else "")
+
+
+def plain_latex(text: str) -> str:
+    """LaTeX text formatting outside math as plain text: \\emph{x}, \\textbf{x}, {\\it x}, \\url{x} -> x;
+    ``quotes'' -> “quotes”; \\textemdash, \\ldots -> —, …; \\%, \\&, \\_ -> %, &, _; \\cite{...} dropped.
+    Math ($x<y$, $\\alpha$) and other commands are left as they are."""
+    if "\\" not in text and "``" not in text:
+        return text
+    maths: list[str] = []
+    text = _MATH_SPAN.sub(lambda m: f"\x00{maths.append(m[0]) or len(maths) - 1}\x00", text)
+    text = _CITE.sub("", _TEX_SYMBOL.sub(_symbol, text))
+    while (styled := _STYLED.sub(r"\1", text)) != text:  # innermost first: \textbf{\emph{x}}
+        text = styled
+    text = _FONT.sub(lambda m: m[1] or "", text)
+    text = re.sub(r"\\+([%&_#])", r"\1", text).replace("\\ ", " ")
+    text = re.sub(r"``(.+?)(?:''|\")", r"“\1”", text, flags=re.S)
+    return re.sub("\x00(\\d+)\x00", lambda m: maths[int(m[1])], text)
+
+
+def clean_abstract(s):
+    """An abstract without a leading "Abstract:" label (or "Abstract.", "Abstract —", "ABSTRACT ") and with LaTeX text
+    formatting written as plain text (plain_latex). Abstracts that start with the word itself ("Abstract reasoning
+    ...", "Abstractive summarization ...") keep it."""
+    m = _ABSTRACT_LABEL.match(s or "")
+    return plain_latex(s[m.end():] if m else s) if s else s
+
+
 def _accent(m: re.Match) -> str:
     mark = m[1] or m[4]
     letter = (m[2] or m[3] or m[5] or m[6]).lstrip("\\")
@@ -232,6 +296,34 @@ def split_exact(q: str) -> tuple[str, list[str]]:
         else:
             keep.append(tok)
     return " ".join(keep), exact
+
+
+def _bare(tok: str) -> str:
+    return tok.lstrip("=").rstrip("*").strip('"')
+
+
+def title_keys(query: str) -> list[str]:
+    """Title keys (norm_title) a query may be looking up: the whole query, unless it has OR, NOT or parentheses,
+    and each "quoted phrase" in it. Excluded terms are left out."""
+    toks = _QUERY_TOKEN.findall(split_query(query or "")[0])
+    texts = [_bare(t) for t in toks if '"' in t]
+    if not any(t in (*_OPS, "(", ")") for t in toks):
+        texts.append(" ".join(map(_bare, toks)))
+    return list(dict.fromkeys(norm_title(t) for t in texts if re.search(r"\w", t)))
+
+
+def query_terms(query: str) -> list[str]:
+    """What a query searches for, as written, without operators and excluded terms:
+    'diffusion -video ("image editing" OR inpaint*) =agentic' -> ['diffusion', '"image editing"', 'inpaint*',
+    '=agentic']."""
+    toks, out, i = _QUERY_TOKEN.findall(split_query(query or "")[0]), [], 0
+    while i < len(toks):
+        tok, i = toks[i], i + 1
+        if tok == "NOT":  # x NOT y: y is left out
+            i = _operand_end(toks, i)
+        elif tok not in (*_OPS, "(", ")") and re.search(r"\w", tok) and tok not in out:
+            out.append(tok)
+    return out
 
 
 def _fold_run(m: re.Match) -> str:
