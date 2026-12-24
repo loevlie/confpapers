@@ -444,8 +444,8 @@ def test_serve_names_the_wikis_and_what_the_network_can_do(store, tmp_path, monk
         return httpd
     monkeypatch.setattr(web, "make_server", make)
     web.serve("0.0.0.0", 0, store, open_browser=False, wikis=[folder], remote_actions=remote)
-    warning, wikis, browsing = capsys.readouterr().err.splitlines()
-    assert wikis == f"Adding to wikis in {folder.resolve()}" and browsing.startswith("Browsing ")
+    warning, serving, wikis = capsys.readouterr().err.splitlines()
+    assert serving.startswith("Serving ") and wikis == f"wiki: {web._home(folder.resolve())}"
     assert made[0].wikis == {"Research/confpapers": folder.resolve()} and made[0].actions is remote
     assert ("can open this page and add papers to your Zotero and wikis, and press" in warning) is remote
 

@@ -418,9 +418,30 @@ def test_serve_warns_when_the_whole_network_can_reach_it(store, monkeypatch, cap
     monkeypatch.setattr(web, "make_server", lambda host, port, store, **kw: httpd)
     web.serve("127.0.0.1" if loopback else "0.0.0.0", 0, store, open_browser=False)
     err = capsys.readouterr().err.splitlines()
-    assert err[-1].startswith("Browsing ")
+    assert err[-1].startswith("Serving ")
     assert (len(err) == 2 and err[0].startswith("warning: listening on 0.0.0.0: anyone on your network")) is warned
     assert len(err) == (2 if warned else 1)
     if warned:  # Zotero and wikis are off then: the warning says where they work
         assert "can open this page and press its Fetch abstracts button" in err[0]
         assert err[0].endswith("keeps it to this computer, where the page can also add papers to Zotero and wikis")
+
+
+def test_serve_moves_to_the_next_free_port_when_asked(store, monkeypatch, capsys):
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", 0))
+    busy.listen()
+    port = busy.getsockname()[1]
+    served = []
+
+    def stop(self, *a, **kw):
+        served.append(self.server_port)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(web.Server, "serve_forever", stop)
+    try:
+        with pytest.raises(OSError, match="already in use"):
+            web.serve("127.0.0.1", port, store, open_browser=False)  # a port asked for: no other
+        web.serve("127.0.0.1", port, store, open_browser=False, try_next=5)
+    finally:
+        busy.close()
+    assert served and served[0] != port
+    assert f"note: port {port} is in use, so using {served[0]}" in capsys.readouterr().err

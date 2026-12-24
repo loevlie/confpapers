@@ -53,6 +53,7 @@ class NotAvailable(Exception):
 
 @dataclass
 class Paper:
+    """One paper's record, as every source returns it and the store keeps it."""
     venue: str
     year: int
     title: str
@@ -73,6 +74,7 @@ class Paper:
 
 
 def venue_name(v: str) -> str:
+    """The canonical name of a venue, in any case or spelling ("nips" -> "NeurIPS"). Raises ValueError."""
     key = re.sub(r"[^A-Z]", "", v.upper())
     if key in _ALIASES:
         return _ALIASES[key]
@@ -83,6 +85,7 @@ def venue_name(v: str) -> str:
 
 
 def check_year(venue: str, year: int) -> None:
+    """Raise NotAvailable if venue can have no papers for year (a future year, ICCV in an even year, ...)."""
     last = date.today().year + 1  # next year's conference can have a schedule or accepted list already
     if year > last:
         raise NotAvailable(f"{venue} {year} is in the future; years up to {last} can be listed")
@@ -105,7 +108,7 @@ try:
     VERSION = _version("confpapers")
 except Exception:  # running from a source tree that isn't installed
     VERSION = "0"
-# Sites see who is calling and where to read about it.
+# Tells sites what is calling and where to read about it.
 USER_AGENT = f"confpapers/{VERSION} (+https://github.com/loevlie/confpapers)"
 
 # Requests to one host start at least HOST_INTERVAL seconds apart, whichever thread sends them, or further apart if
@@ -278,7 +281,7 @@ def http_get(url: str, tries: int = 4, wait: float = 3, **kw) -> requests.Respon
         _local.s = requests.Session()
         _local.s.headers["User-Agent"] = USER_AGENT
     s = _local.s
-    # A stand-in session (as in tests) reaches no site: no robots.txt to read, no one to space requests out for.
+    # A substitute session (a test double) reaches no site: there is no robots.txt to read and no host to pace.
     interval = _interval(url, s) if isinstance(s, requests.Session) else 0.0
     quick = not _fails.get(host)  # a host that just failed doesn't get another quick retry
     n = 0
@@ -392,6 +395,7 @@ def _detex(s: str) -> str:
 
 
 def clean_name(name: str) -> str:
+    """An author name without entities, LaTeX accents, footnote marks or titles ("Lee*", "Dr. Ann Lee")."""
     name = squash(_NAME_JUNK.sub("", squash(_detex(_unent(name)))))  # squashed first: junk is found at either end
     if " ." in name or name.startswith("."):
         # A dot standing alone: after an initial it is the initial's ("Leonardo F . R. Ribeiro"); otherwise what is
@@ -401,12 +405,14 @@ def clean_name(name: str) -> str:
 
 
 _SOFT_HYPHEN_CAPS = re.compile(r"(?<=[a-z])\(cid:173\)\s*(?=[A-Z])")
+
+
 def clean_abstract(text: str) -> str:
     """Tidy an abstract from any site: drop a leading "Abstract:" label, write LaTeX text formatting as plain text
-    (plain_latex; math stays as it is), and drop the (cid:NNN) codes PDF extraction leaves for glyphs it can't map.
+    (plain_latex; math is kept), and drop the (cid:NNN) codes PDF extraction leaves for glyphs it can't map.
+
     (cid:173) is a soft hyphen where a word was broken across lines: "inaccu(cid:173) rate" is "inaccurate", but
-    "Polak(cid:173) Ribiere" keeps its hyphen. Other codes (ligatures, symbols) can't be recovered and are dropped.
-    Text with none of these is returned as it is."""
+    "Polak(cid:173) Ribiere" keeps its hyphen. Other codes (ligatures, symbols) can't be recovered."""
     text = _label_and_latex(text)
     if "(cid:" not in text:
         return text
@@ -415,6 +421,7 @@ def clean_abstract(text: str) -> str:
 
 
 def clean_title(title: str) -> str:
+    """A title with leftover entities and LaTeX accents decoded."""
     return _detex(_unent(title))
 
 
@@ -451,6 +458,7 @@ _BIB_FIELD = re.compile(r"^[ \t]*(\w+)[ \t]*=[ \t]*\{(.*?)\}(?:,[ \t]*$(?=\s*^[ 
 
 
 def parse_pmlr_bib(bib: str, year: int) -> list[Paper]:
+    """ICML papers from a PMLR volume's bibliography.bib."""
     out = []
     for entry in re.split(r"^@InProceedings\{", bib, flags=re.M | re.I)[1:]:
         key, _, body = entry.partition(",")
@@ -465,6 +473,7 @@ def parse_pmlr_bib(bib: str, year: int) -> list[Paper]:
 
 
 def icml(year: int) -> list[Paper]:
+    """ICML papers from proceedings.mlr.press, from the volume whose label names the year."""
     base = "https://proceedings.mlr.press/"
     for vol, label in re.findall(r"<b>Volume (\d+)</b></a>\s*([^<]*)", _text(base)):
         if squash(label) in (f"Proceedings of ICML {year}", f"ICML {year} Proceedings"):
@@ -475,6 +484,7 @@ def icml(year: int) -> list[Paper]:
 # ---------------------------------------------------------------- NeurIPS and ICLR proceedings
 
 def parse_neurips(text: str, venue: str, year: int, host: str) -> list[Paper]:
+    """Papers on a proceedings index page (proceedings.neurips.cc, and proceedings.iclr.cc, which shares its layout)."""
     out = []
     for a in _doc(text).xpath('//a[contains(@href,"/hash/")]'):
         li = next(a.iterancestors("li"), None)
@@ -494,6 +504,7 @@ def parse_neurips(text: str, venue: str, year: int, host: str) -> list[Paper]:
 
 
 def neurips(year: int) -> list[Paper]:
+    """NeurIPS papers from proceedings.neurips.cc."""
     host = "proceedings.neurips.cc"
     return parse_neurips(_text(f"https://{host}/paper_files/paper/{year}", True), "NeurIPS", year, host)
 
@@ -566,6 +577,7 @@ def _schedule_url(venue: str, year: int, kind: str) -> str:
 
 
 def schedule(venue: str, year: int) -> list[Paper]:
+    """Papers on the conference's poster schedule; [] for a venue without one (EMNLP)."""
     if venue not in SCHEDULE_HOST:
         return []
     return parse_schedule(_cached_text(_schedule_url(venue, year, "Poster"), True, ttl=120), venue, year,
@@ -703,6 +715,7 @@ def _split_names(s: str) -> list[str]:
 
 
 def parse_iclr_2013(text: str) -> list[Paper]:
+    """Papers on the iclr.cc archive's 2013 proceedings page."""
     root = _doc(text).xpath('//table[contains(@class,"sites-layout-name-one-column")]')[0]
     lines = [squash(x) for x in (re.sub(r"\[\w+\]", "", l) for l in _flat_lines(root)[1:]) if squash(x)]
     return [Paper("ICLR", 2013, t, _split_names(a), source="iclr.cc", url=_ARCHIVE + "2013/conference-proceedings.html")
@@ -710,6 +723,7 @@ def parse_iclr_2013(text: str) -> list[Paper]:
 
 
 def parse_iclr_2014(text: str) -> list[Paper]:
+    """Papers on the iclr.cc archive's 2014 proceedings page, matched to their arXiv links."""
     root = _doc(text).xpath('//table[contains(@class,"sites-layout-name-one-column")]')[0]
     links = [(squash(a.text_content()), a.get("href")) for a in root.xpath('.//a[contains(@href,"arxiv.org")]')]
     body = squash(" ".join(_flat_lines(root)))
@@ -742,12 +756,14 @@ def parse_iclr_wiki(text: str, year: int) -> list[Paper]:
 
 
 def parse_iclr_2017(text: str) -> list[Paper]:
+    """Titles on the iclr.cc archive's 2017 poster list (authors come from fill_gaps)."""
     titles = re.findall(r"^\s*(?:<p>)?\s*[A-Z]+\d+: (.*?)\s*(?:<br\s*/?>|</p>|$)", text, re.M)
     return [Paper("ICLR", 2017, squash(html.unescape(re.sub(r"<[^>]+>", "", t))), source="iclr.cc",
                   url=_ARCHIVE + "www/doku.php%3Fid=iclr2017:conference_posters.html") for t in titles]
 
 
 def iclr(year: int) -> list[Paper]:
+    """ICLR papers: proceedings.iclr.cc from 2024, the iclr.cc archive or schedule before, gaps filled by fill_gaps."""
     if year >= 2024:
         host = "proceedings.iclr.cc"
         return parse_neurips(_text(f"https://{host}/paper_files/paper/{year}", True), "ICLR", year, host)
@@ -803,15 +819,15 @@ def fill_gaps(papers: list[Paper], year: int) -> None:
             problems.append(f"{name} {'rate limited' if code == 429 else f'HTTP {code}' if code else e.__class__.__name__}")
     untitled = sum(not p.title for p in papers)
     if untitled:
-        warnings.warn(f"ICLR {year}: {untitled} listings on iclr.cc show another event's title and couldn't be "
-                      "identified, so they are left out")
+        warnings.warn(f"ICLR {year}: {untitled} iclr.cc listings show another event's title and couldn't be "
+                      "identified; they are left out")
     named = [p for p in papers if p.title]
     no_authors = sum(not p.authors for p in named)
     if problems or no_authors:
         missing = f"{no_authors} paper{'s' * (no_authors != 1)} without authors and " if no_authors else ""
         warnings.warn(f"ICLR {year}: {missing}{sum(not p.abstract for p in named)} without abstracts"
                       f"{' (' + '; '.join(problems) + ')' if problems else ''}. "
-                      f"Try again later with: confpapers sync ICLR {year} --refresh")
+                      f"Retry later with: confpapers sync ICLR {year} --refresh")
 
 
 def fill_from_pages(papers: list[Paper], year: int) -> None:
@@ -1071,7 +1087,7 @@ def arxiv_search(items: list[tuple[str, list[str], int | None]], batch: int = _A
             params = dict(search_query=q, start=0, max_results=20 * len(chunk))
             entries = parse_arxiv(_arxiv_get(params))
             if not entries and kind == 0 and len(chunk) >= 3:
-                # The API now and then answers 200 with an empty feed. Several titles all missing is unlikely
+                # The API sometimes answers 200 with an empty feed. Several titles all missing is unlikely
                 # enough to be worth one more try.
                 entries = parse_arxiv(_arxiv_get(params))
             for i in chunk:
@@ -1117,6 +1133,7 @@ def arxiv_pdfs(papers: list[Paper]) -> list[str]:
 
 
 def arxiv_pdf(paper: Paper) -> str:
+    """arxiv_pdfs for one paper."""
     return arxiv_pdfs([paper])[0]
 
 
@@ -1126,6 +1143,7 @@ _CVF = "https://openaccess.thecvf.com/"
 
 
 def parse_cvf(text: str, venue: str, year: int) -> list[Paper]:
+    """Papers on an openaccess.thecvf.com listing page (CVPR, ICCV)."""
     out = []
     for dt in _doc(text).xpath('//dt[@class="ptitle"]'):
         a = dt.find(".//a")
@@ -1147,6 +1165,7 @@ def parse_cvf(text: str, venue: str, year: int) -> list[Paper]:
 
 
 def cvf(venue: str, year: int) -> list[Paper]:
+    """CVPR or ICCV papers from openaccess.thecvf.com."""
     papers = parse_cvf(_text(f"{_CVF}{venue}{year}?day=all", True), venue, year)
     if not papers:  # 2018-2020 are split by day
         days = re.findall(r'href="([^"]*\?day=\d{4}-[^"]*)"', _text(f"{_CVF}{venue}{year}", True))
@@ -1159,6 +1178,7 @@ def cvf(venue: str, year: int) -> list[Paper]:
 # ---------------------------------------------------------------- ECCV
 
 def parse_ecva(text: str, year: int) -> list[Paper]:
+    """The year's papers on ecva.net's papers page, which lists every ECCV."""
     base, out = "https://www.ecva.net/", []
     for dt in _doc(text).xpath(f'//dt[@class="ptitle"][.//a[contains(@href,"eccv_{year}/")]]'):
         a = dt.find(".//a")
@@ -1180,6 +1200,7 @@ def parse_ecva(text: str, year: int) -> list[Paper]:
 
 
 def eccv(year: int) -> list[Paper]:
+    """ECCV papers from ecva.net."""
     papers = parse_ecva(_cached_text("https://www.ecva.net/papers.php"), year)
     try:
         split_run_on_names(papers)
@@ -1226,6 +1247,7 @@ _ACL = "https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml/
 
 
 def parse_acl(xml: bytes, venue: str, year: int) -> list[Paper]:
+    """Papers in an ACL Anthology XML file: the conference's volumes, without tutorials and co-located workshops."""
     root = etree.fromstring(xml, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True))
     coll, out = root.get("id"), []
     old_style = coll[0].isalpha()
@@ -1255,6 +1277,7 @@ def parse_acl(xml: bytes, venue: str, year: int) -> list[Paper]:
 
 
 def emnlp(venue: str, year: int) -> list[Paper]:
+    """EMNLP or EMNLP Findings papers from the ACL Anthology's data files."""
     name = f"{year}.findings" if venue == "EMNLP-Findings" else f"{year}.emnlp" if year >= 2020 else f"D{year % 100:02d}"
     xml = _text(f"{_ACL}{name}.xml", True)
     return parse_acl(xml.encode(), venue, year) if xml else []
@@ -1297,8 +1320,9 @@ def _listing(venue: str, year: int) -> list[Paper]:
             sched = []
         if len(sched) > 2 * len(papers):
             if papers:
-                warnings.warn(f"{venue} {year} proceedings list only {len(papers)} papers so far; using the "
-                              f"conference schedule ({len(sched)}). Later: confpapers sync {venue} {year} --refresh")
+                warnings.warn(f"{venue} {year}: the proceedings list only {len(papers)} papers so far, so the "
+                              f"conference schedule ({len(sched)}) is used. Retry later with: confpapers sync {venue} "
+                              f"{year} --refresh")
             papers = sched
             try:  # the schedule files a Datasets & Benchmarks paper as a plain poster; the site's list of them doesn't
                 tracks = list_tracks(venue, year)
@@ -1323,6 +1347,9 @@ def tidy(papers: list[Paper], venue: str) -> None:
 
 
 def fetch(venue: str, year: int) -> list[Paper]:
+    """Every paper of venue in year from the official sources, tidied, deduplicated and given ids.
+
+    Raises NotAvailable when the venue has no papers online for that year."""
     venue = venue_name(venue)
     check_year(venue, year)
     with ThreadPoolExecutor(1) as pool:  # the schedule's oral/spotlight lists, from another host meanwhile

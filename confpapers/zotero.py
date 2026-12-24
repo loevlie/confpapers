@@ -42,7 +42,7 @@ LOCAL_OFF = ("Zotero's local API is off, so the library can't be read: in Zotero
              "turn on \"Allow other applications on this computer to communicate with Zotero\". Or set "
              f"ZOTERO_API_KEY to read it from zotero.org ({KEYS_PAGE})")
 BAD_KEY = f"zotero.org refused the API key (check ZOTERO_API_KEY, or make a new key at {KEYS_PAGE})"
-sleep = time.sleep  # tests replace it
+sleep = time.sleep  # looked up at call time, so it can be replaced
 
 
 class ZoteroError(Exception):

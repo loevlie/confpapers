@@ -1,4 +1,4 @@
-"""Text helpers: title normalisation, LaTeX clean-up, name handling."""
+"""Text helpers: title normalization, LaTeX clean-up, query parsing and author names."""
 from __future__ import annotations
 
 import html
@@ -25,6 +25,7 @@ _LETTER = re.compile(r"\\(" + "|".join(sorted(_LETTERS, key=len, reverse=True)) 
 
 
 def squash(s: str) -> str:
+    """Collapse runs of whitespace to single spaces and strip the ends."""
     return re.sub(r"\s+", " ", s or "").strip()
 
 
@@ -47,9 +48,9 @@ def _plain_char(c: str) -> str:
 
 
 def plain_letters(s):
-    """Letters and digits written as a ligature, in a math font or full width, as the plain ones: 'Uniﬁed' ->
-    'Unified', 'ℓ1' -> 'l1', 'Best-of-𝑁' -> 'Best-of-N'. Only letters and digits become letters and digits, so words
-    split where they did before; superscripts, subscripts and symbols (n², xₜ, ™) are kept as they are."""
+    """Replace letters and digits written as ligatures, in math fonts or full width with plain ones: 'Uniﬁed' ->
+    'Unified', 'ℓ1' -> 'l1', 'Best-of-𝑁' -> 'Best-of-N'. Word boundaries don't move; superscripts, subscripts and
+    symbols (n², xₜ, ™) are kept."""
     if not s or s.isascii() or unicodedata.is_normalized("NFKC", s):
         return s
     return re.sub(r"[^\x00-\x7f]", lambda m: _plain_char(m[0]), s)
@@ -75,7 +76,7 @@ def _symbol(m: re.Match) -> str:
 
 
 def plain_latex(text: str) -> str:
-    """LaTeX text formatting outside math as plain text: \\emph{x}, \\textbf{x}, {\\it x}, \\url{x} -> x;
+    """Rewrite LaTeX text formatting outside math as plain text: \\emph{x}, \\textbf{x}, {\\it x}, \\url{x} -> x;
     ``quotes'' -> “quotes”; \\textemdash, \\ldots -> —, …; \\%, \\&, \\_ -> %, &, _; \\cite{...} dropped.
     Math ($x<y$, $\\alpha$) and other commands are left as they are."""
     if "\\" not in text and "``" not in text:
@@ -92,9 +93,8 @@ def plain_latex(text: str) -> str:
 
 
 def clean_abstract(s):
-    """An abstract without a leading "Abstract:" label (or "Abstract.", "Abstract —", "ABSTRACT ") and with LaTeX text
-    formatting written as plain text (plain_latex). Abstracts that start with the word itself ("Abstract reasoning
-    ...", "Abstractive summarization ...") keep it."""
+    """Drop a leading "Abstract:" label ("Abstract.", "Abstract —", "ABSTRACT ") and apply plain_latex. Abstracts
+    that start with the word itself ("Abstract reasoning ...", "Abstractive ...") keep it."""
     m = _ABSTRACT_LABEL.match(s or "")
     return plain_latex(s[m.end():] if m else s) if s else s
 
@@ -117,7 +117,7 @@ def delatex(s: str) -> str:
 
 
 def bib_names(s: str) -> list[str]:
-    """'Last, First and Last, First' -> ['First Last', ...]"""
+    """Split a BibTeX author list: 'Last, First and Last, First' -> ['First Last', ...]."""
     out = []
     for name in re.split(r"\s+and\s+", squash(s)):
         parts = [p.strip() for p in name.split(",") if p.strip()]
@@ -127,7 +127,7 @@ def bib_names(s: str) -> list[str]:
 
 
 def parse_years(spec) -> list[int]:
-    """'2024', '2020-2023', '2019,2022-2024', an int, or an iterable of those."""
+    """Sorted years from '2024', '2020-2023', '2019,2022-2024', an int, or an iterable of those."""
     if spec is None:
         return []
     if isinstance(spec, int):
@@ -148,14 +148,14 @@ _OPS = ("AND", "OR", "NOT")
 
 
 def fts_query(q: str, plain: bool = False) -> str:
-    """Make free text a valid SQLite FTS5 query that still asks for what it says.
+    """Turn free text into a valid SQLite FTS5 query with the same meaning.
 
     Words are ANDed. "quoted phrases", OR, AND, NOT, parentheses and trailing * keep working; everything else is
     quoted, so 'chain-of-thought' or 'C++' can't be a syntax error. Harmless slips are mended: an AND or OR with
     nothing to join, or a NOT with nothing after it, is dropped; an unmatched parenthesis gets its partner at the
-    start or end; "a AND NOT b" is "a NOT b"; a query of nothing but operators looks for them as words. A NOT with
-    nothing before it ("(NOT a)", "a OR NOT b") raises ValueError: no valid query means the same (split_query
-    turns a leading NOT into an exclusion before this). plain=True quotes the operators too.
+    start or end; "a AND NOT b" is "a NOT b"; a query of only operators searches for them as words. A NOT with
+    nothing before it ("(NOT a)", "a OR NOT b") raises ValueError, as no valid query means the same (split_query
+    has already turned a leading NOT into an exclusion). plain=True quotes the operators too.
     """
     toks: list[str] = []
     for tok in re.findall(r'"[^"]*"\*?|[()]|[^\s()"]+', q):
@@ -313,7 +313,7 @@ def title_keys(query: str) -> list[str]:
 
 
 def query_terms(query: str) -> list[str]:
-    """What a query searches for, as written, without operators and excluded terms:
+    """The terms a query searches for, as written, without operators and excluded terms:
     'diffusion -video ("image editing" OR inpaint*) =agentic' -> ['diffusion', '"image editing"', 'inpaint*',
     '=agentic']."""
     toks, out, i = _QUERY_TOKEN.findall(split_query(query or "")[0]), [], 0

@@ -1,4 +1,4 @@
-"""Local SQLite cache with full-text search."""
+"""The local paper store: SQLite with a full-text index, filled from the proceedings sites on demand."""
 from __future__ import annotations
 
 import dataclasses
@@ -84,6 +84,7 @@ we well were what when where whether which while who whose why will with within 
 
 
 def home() -> Path:
+    """Folder of the store: $CONFPAPERS_HOME, else ~/.confpapers."""
     return Path(os.environ.get("CONFPAPERS_HOME", "~/.confpapers")).expanduser()
 
 
@@ -133,6 +134,8 @@ def _sql_default(f: dataclasses.Field) -> str:
 
 
 class Store:
+    """The paper database at `path` (default: papers.db in home()), created and migrated as needed."""
+
     def __init__(self, path: str | Path | None = None):
         path = Path(path) if path else home() / "papers.db"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +148,7 @@ class Store:
         self.db.execute("PRAGMA temp_store=MEMORY")  # big result sets are sorted in memory, not in temp files
         self.db.execute("PRAGMA cache_size=-65536")  # up to 64 MB of pages
         if self.db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
-            try:  # readers no longer wait for writers, and each commit is cheap
+            try:  # in WAL mode readers don't wait for writers, and commits are cheap
                 self.db.execute("PRAGMA journal_mode=WAL")
             except sqlite3.OperationalError:  # another process is writing; try again next time
                 pass
@@ -155,7 +158,7 @@ class Store:
         self._migrate()
         self._columns()
         if self.db.execute("SELECT 1 FROM papers WHERE tkey IS NULL LIMIT 1").fetchone():
-            with self.db:  # rows written by an older version of this code
+            with self.db:  # rows written before the tkey column existed
                 self.db.execute("UPDATE papers SET tkey = norm_title(title) WHERE tkey IS NULL")
 
     def _migrate(self) -> None:
@@ -201,6 +204,7 @@ class Store:
     # ---- download
 
     def synced(self) -> dict[tuple[str, int], tuple[int, str]]:
+        """{(venue, year): (papers, download time)} for every downloaded venue-year."""
         return {(v, y): (n, at) for v, y, n, at in self.db.execute("SELECT venue, year, n, at FROM syncs")}
 
     def sync(self, venue: str, year: int, refresh: bool = False) -> int:
@@ -255,10 +259,13 @@ class Store:
         return len(papers)
 
     def ensure(self, venues, years, log: Callable[[str], None] = lambda s: None, refresh: bool = False) -> None:
-        """Download whichever of these venue-years are missing (all of them with refresh); log the ones that don't
-        exist. venues may be "all"; years anything parse_years reads. Different sites download at the same time.
-        Failures are logged and, once the rest are saved, the first one is raised. A venue-year that had no papers
-        online is skipped for a day (a week if it's two or more years back) unless refresh is set."""
+        """Download whichever of these venue-years are missing (all of them with refresh).
+
+        venues may be "all"; years anything parse_years reads. Venue-years that don't exist are logged and
+        skipped. Different sites download in parallel. Failures are logged and, once the rest are saved, the
+        first is raised. A venue-year that had no papers online is skipped for a day (a week if it is two or more
+        years back) unless refresh is set.
+        """
         have, todo, now = self.synced(), [], datetime.now(timezone.utc)
         empty = {} if refresh else {(v, y): (reason, datetime.fromisoformat(at)) for v, y, reason, at in
                                     self.db.execute("SELECT venue, year, reason, at FROM unavailable")}
@@ -349,8 +356,8 @@ class Store:
 
     @staticmethod
     def _checked(fn, query, *args):
-        """fn(query, ...), with a query the index rejects reported as a ValueError. fts_query already mends what
-        can be mended without changing the meaning, so the query is never retried as something else."""
+        """fn(query, ...), with a query the index rejects raised as ValueError. fts_query already mends what it
+        can without changing the meaning, so the query is not retried in another form."""
         try:
             return fn(query, *args)
         except sqlite3.OperationalError as e:
@@ -368,7 +375,7 @@ class Store:
         author: one person's name, in any order; case, accents and initials ("K. He") are forgiven. A list of
         names keeps papers by all of them.
         sort: relevance, year (newest first), oldest or title. offset skips that many results (for paging).
-        presentation: "oral", "spotlight" or "poster", or a list of them (where the conference schedule says).
+        presentation: "oral", "spotlight" or "poster", or a list of them (where the conference schedule marks it).
         """
         if sort not in SORTS:
             raise ValueError(f"unknown sort {sort!r}; choose from {', '.join(SORTS)}")
@@ -396,8 +403,8 @@ class Store:
         return found
 
     def _title_first(self, query, venues, years, track, presentation) -> tuple[list[str], list]:
-        """ORDER BY terms (and their arguments) that put papers titled exactly as the query, or as a "phrase" in it,
-        first and titles that start with it next, if such a paper is in scope. Otherwise none, and bm25 ranks."""
+        """ORDER BY terms and their arguments that put papers titled exactly as the query (or a "phrase" in it)
+        first and titles starting with it next, if such a paper is in scope; otherwise none, and bm25 ranks."""
         keys = title_keys(query)
         if not keys:
             return [], []
@@ -429,7 +436,7 @@ class Store:
         """(venue, year, matching papers, all papers) for each stored venue-year in scope: how a topic grew.
 
         Venues whose abstracts aren't stored are matched on titles only; title_only=True compares like with like.
-        With presentation, both counts are of those papers only (say, the share of orals on a topic).
+        With presentation, both counts are of those papers only (e.g. the share of orals on a topic).
         """
         vs, ys, tr = self._scope(venues, years, track)
         pr = _as_list(presentation)
@@ -453,8 +460,9 @@ class Store:
 
     def explain(self, query: str, *, venues=None, years=None, title_only: bool = False, track=None,
                 presentation=None, author=None, limit: int | None = 10) -> list[tuple[str, list[tuple[str, int]]]]:
-        """What each term of the query found: the words it matched in the matching papers, with how many of those
-        papers have each, most first. The index matches stems, so explain("transformer") gives
+        """The words each query term matched in the matching papers, with how many papers have each, most first.
+
+        The index matches stems, so explain("transformer") gives
         [("transformer", [("transformer", 812), ("transformers", 301), ("transformation", 34)])]. An =exact term
         matches only itself (with a trailing *, the words starting with it); a "phrase" is counted as a whole.
         Words are in lower case without accents. limit: how many words per term (None for all).
@@ -514,7 +522,7 @@ class Store:
 
     def similar(self, paper: Paper | str, venues=None, years=None, track=None, limit: int = 20, *,
                 fetch: bool = False) -> list[Paper]:
-        """Papers most like `paper`: a Paper, a stored paper's id or title, or any text (say, your own abstract).
+        """Papers most like `paper`: a Paper, a stored paper's id or title, or any text (e.g. your own abstract).
 
         Ranks by the distinctive words they share with its title (which counts triple) and abstract.
         fetch=True first reads the abstract of a stored paper that has none from its official page (one request,
@@ -525,10 +533,10 @@ class Store:
             paper = self.lookup(paper) or Paper("", 0, "", abstract=paper)
         if fetch and paper.id and paper.page and not paper.abstract:
             try:
-                with warnings.catch_warnings():  # a site refusing or a dropped connection: carry on without it
+                with warnings.catch_warnings():  # a refusing site or a dropped connection: carry on without it
                     warnings.simplefilter("ignore")
                     self.fetch_abstracts([paper])
-            except Exception:  # the abstract only sharpens the ranking; never fail for want of it
+            except Exception:  # the abstract only improves the ranking; never fail without it
                 pass
         words = Counter(re.findall(r"\w+", (paper.abstract or "").lower()))
         for w in re.findall(r"\w+", paper.title.lower()):
@@ -547,8 +555,8 @@ class Store:
         return self._papers(self.db.execute(sql, [match, key] + args))
 
     def _tokens(self, words: list[str], sql: str) -> list[tuple]:
-        """The rows sql gives with words tokenized as the index does them: temp.mlt_terms holds (term, doc, col,
-        offset) for each token, doc being the word's place in words; temp.vocab is the index's (term, doc, cnt)."""
+        """Rows of sql with words tokenized as the index does: temp.mlt_terms holds (term, doc, col, offset) for
+        each token, doc being the word's position in words; temp.vocab is the index's (term, doc, cnt)."""
         db = self.db
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.mlt USING fts5(w, "
                    "tokenize='porter unicode61 remove_diacritics 2')")
@@ -564,7 +572,7 @@ class Store:
         return {words[i]: s for i, s in self._tokens(words, "SELECT doc, term FROM temp.mlt_terms WHERE offset = 0")}
 
     def _distinctive(self, words: Counter, k: int, stored: bool) -> list[str]:
-        """The k words with the highest weight x rarity in the index, one per stem."""
+        """The k words with the highest weight times rarity in the index, one per stem."""
         listed = list(words)
         # (stem, which word, how many papers have it) for each word found in the index
         found = self._tokens(listed, "SELECT m.term, m.doc, v.doc FROM temp.mlt_terms m "
@@ -590,7 +598,7 @@ class Store:
         return [found[i] for i in ids if i in found]
 
     def by_title(self, venues=None, years=None, keys: set[str] | None = None) -> dict[str, Paper]:
-        """Stored papers keyed by normalised title, optionally only those whose key is in keys. Newest wins."""
+        """Stored papers keyed by normalized title, optionally only those whose key is in keys. Newest wins."""
         vs, ys, _ = self._scope(venues, years, None)
         where, args, *_ = self._where("", vs, ys, "", [], False)
         sql = f"SELECT p.tkey, {self._select} FROM papers p WHERE {where}"

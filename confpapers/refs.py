@@ -27,15 +27,17 @@ CLOSE = 0.88   # title similarity of a close match, as in citations._Pool.near
 COMMON = 2000  # titles a word may be in and still count as rare, as in _Pool.near
 CANDIDATES = 200  # stored titles compared with each query, the best by the search index's ranking
 HINT = 0.6     # similarity of "did you mean" candidates: difflib.get_close_matches' default cutoff
-_STOP = frozenset("a an and are as at by for from in is of on or the to towards via with".split())  # as citations
+_STOP = frozenset("a an and are as at by for from in is of on or the to towards via with".split())  # citations._STOP
 _TEX = re.compile(r"\\[A-Za-z]+")
 
 
 @dataclass
 class Match:
-    """What one item of a list resolved to. level "exact": the same title ignoring case, accents, punctuation and
-    LaTeX markup, or the same id, DOI or link. "close": a near-identical title, or the same title with or without
-    its subtitle; worth a look. "none": no paper. candidates: other likely papers, best first, when unsure."""
+    """What one item of a list resolved to.
+
+    level is "exact" for the same title (ignoring case, accents, punctuation and LaTeX markup) or the same id, DOI
+    or link; "close" for a near-identical title, or the same title with or without its subtitle, worth a look;
+    "none" for no paper. candidates holds other likely papers, best first, when unsure."""
     query: str
     paper: Paper | None = None
     level: str = "none"
@@ -288,9 +290,11 @@ def _first(venue: str, year: int) -> tuple:
 
 
 def resolve(store, titles: list, *, venues=None, years=None) -> list[Match]:
-    """A Match for each item, in order. Items are titles, or stored ids, DOIs, paper URLs, arXiv ids and BibTeX
-    keys (found with get(), exact when found), or Entry objects from read_bib (their DOI or URL first, then their title).
-    venues and years limit which stored papers a title can match.
+    """A Match for each item, in order.
+
+    Items are titles; stored ids, DOIs, paper URLs, arXiv ids and BibTeX keys (found with get(), exact when found);
+    or Entry objects from read_bib (their DOI or URL first, then their title). venues and years limit which stored
+    papers a title can match.
 
     exact: the same title ignoring case, accents, punctuation and LaTeX markup (not + or #). If several stored
     papers have it, the earliest, with the others as candidates.

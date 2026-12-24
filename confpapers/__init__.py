@@ -1,12 +1,12 @@
 """Find, read and cite ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP papers by venue and year.
 
     import confpapers as cp
-    ps = cp.papers("ICLR", 2024, query="diffusion")    # Results: a list of Paper that shows itself nicely
+    ps = cp.papers("ICLR", 2024, query="diffusion")    # Results: a list of Paper with display and export
     ps.show(); ps.save("diffusion.html"); ps.to_df()
     cp.cited_by("LoRA: Low-Rank Adaptation of Large Language Models", venues="ICLR", years=2024)
     cp.cite("reading-list.txt"); cp.get("10.18653/v1/2024.emnlp-main.1"); ps.to_zotero("Reading")
 
-Submodules load on first use, so importing confpapers (and starting the `confpapers` command) stays fast.
+Submodules load on first use, so importing confpapers and starting the `confpapers` command stay fast.
 """
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def papers(venues=None, years=None, query: str = "", author: str | list[str] = "
 
 
 def _shown(author) -> str:
-    """The author shown in bold: the first of a list."""
+    """The author to highlight: the first of a list."""
     return author if isinstance(author, str) else next(iter(author), "")
 
 
@@ -122,11 +122,10 @@ def trend(query: str = "", venues=None, years=None, author: str | list[str] = ""
           title_only: bool = False, presentation=None, store=None) -> list[tuple[str, int, int, int]]:
     """(venue, year, matching papers, all papers) per stored venue-year: how a topic grew.
 
-    venues "all" means every venue; author a name, or a list of names for papers by all of them. Venues without
-    stored abstracts are matched on titles only; title_only=True compares like with like. Venue-years named
-    explicitly are downloaded on first use.
-    confpapers.export.trend_text(rows) prints them as a table, trend_csv(rows) and trend_json(rows) as data, and
-    plot_trend() draws them.
+    venues "all" means every venue; author is a name, or a list of names for papers by all of them. Venues
+    without stored abstracts are matched on titles only; title_only=True compares like with like. Venue-years
+    named explicitly are downloaded on first use. export.trend_text, trend_csv and trend_json format the rows;
+    plot_trend() charts them.
     """
     from .sources import venue_name
     from .text import parse_years
@@ -139,9 +138,9 @@ def trend(query: str = "", venues=None, years=None, author: str | list[str] = ""
 
 def plot_trend(query: str = "", venues=None, years=None, path=None, *, author: str | list[str] = "", track=None,
                title_only: bool = False, metric: str = "share", theme: str = "dark", store=None):
-    """Save a chart of trend(...) and return its Path: .svg (default name trend-<query>.svg in the current
-    folder; animated in a browser), .html (chart and table) or .png (needs Chrome, Chromium, Edge or Brave).
-    metric "share" (of all papers) or "count"; theme "dark" or "light".
+    """Save a chart of trend(...) and return its Path: .svg (default: trend-<query>.svg in the current folder),
+    .html (chart and table) or .png (needs Chrome, Chromium, Edge or Brave). metric: "share" (of all papers) or
+    "count"; theme: "dark" or "light".
 
     >>> plot_trend("diffusion", "all", "2016-2026", "diffusion.svg", title_only=True)
     """
@@ -189,8 +188,8 @@ def get(*ids, store=None) -> Results:
 
 
 def citation_counts(items, refresh: bool = False, store=None):
-    """Set .citations (times cited, per OpenAlex) on each paper and return the papers. Free (OpenAlex's
-    autocomplete costs no credits): one or two requests per paper, cached 7 days."""
+    """Set .citations (times cited, per OpenAlex) on each paper and return the papers. Free, since OpenAlex's
+    autocomplete costs no credits: one or two requests per paper, cached 7 days."""
     from .citations import citation_counts as _counts
     _counts(_store(store), items, refresh)
     return items
@@ -199,12 +198,12 @@ def citation_counts(items, refresh: bool = False, store=None):
 def serve(host: str = "127.0.0.1", port: int = 8765, store=None, open_browser: bool = True, *, wikis=(),
           remote_actions: bool = False) -> None:
     """Browse the store in a local web page at http://host:port/ until Ctrl-C. wikis: folders the page may add
-    papers to (say [cp.wiki.locate()]); remote_actions: see web.make_server."""
+    papers to (e.g. [cp.wiki.locate()]); remote_actions: see web.make_server."""
     from .web import serve as _serve
     _serve(host, port, store, open_browser, wikis=wikis, remote_actions=remote_actions)
 
 
 def to_df(items):
-    """List of papers -> pandas DataFrame (needs pandas installed)."""
+    """A pandas DataFrame with one row per paper (needs pandas)."""
     import pandas as pd
     return pd.DataFrame([p.to_dict() for p in items])

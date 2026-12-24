@@ -66,9 +66,9 @@ _POSTS = {"/api/abstracts": ("fetching abstracts", 65536),  # path: (what it doe
 _ACTIONS = ("/api/zotero", "/api/wiki")  # what only this computer's own pages may do (Server.actions)
 ACTIONS_OFF = ("adding to Zotero or a wiki is off while the page is open to your network (--host): anyone there "
                "could use it")
-ZOTERO_DOWN = "Zotero isn't running. Start the Zotero app first."  # the page's short zotero.NOT_RUNNING
-SKIP_OFF = "To skip papers you already have: Zotero Settings → Advanced → \"Allow other applications…\""
-
+ZOTERO_DOWN = "Zotero isn't running; start the Zotero app and try again"  # the page's short zotero.NOT_RUNNING
+SKIP_OFF = ("To skip papers already in your library, turn on Zotero Settings → Advanced → "
+            "\"Allow other applications…\"")
 
 
 # ---------------------------------------------------------------- API
@@ -133,6 +133,7 @@ def links(p: Paper) -> list[list[str]]:
 
 
 def item(p: Paper) -> dict:
+    """A paper as the API sends it: its fields, links, BibTeX and whether its abstract can be fetched."""
     d = p.to_dict()
     page = d.pop("page", "")
     d.pop("source", None)
@@ -155,17 +156,19 @@ def tracks(store: Store) -> list[str]:
 
 
 def api_meta(store: Store, qs: dict) -> dict:
+    """GET /api/meta: venues, stored venue-years, tracks, sort orders and export formats."""
     stored = store.db.execute("SELECT venue, year, COUNT(*) FROM papers GROUP BY 1, 2").fetchall()
     return {"venues": VENUES, "stored": stored, "tracks": tracks(store), "formats": list(export.FORMATS),
             "sorts": SORTS, "total": sum(r[2] for r in stored), "path": str(store.path), "max_html": MAX_HTML}
 
 
 def api_search(store: Store, qs: dict) -> dict:
+    """GET /api/search: one page of matches, with match counts per venue-year on the first page."""
     t = time.perf_counter()
     f = filters(qs)
     offset, n = _int(qs, "offset", 0, 0, 1_000_000), _int(qs, "n", PAGE_SIZE, 1, MAX_PAGE)
     out: dict = {"offset": offset, "venues": f["venues"]}
-    if seed := _one(qs, "similar"):  # papers like one paper, within the venue, year and track filters
+    if seed := _one(qs, "similar"):  # within the venue, year and track filters
         found = _similar(store, f, seed)
         out["papers"] = [item(p) for p in found[offset:offset + n]]
         out["seed"] = next((item(p) for p in store.by_ids([seed])), None)
@@ -325,6 +328,7 @@ _WRITERS = {
 
 
 def api_abstracts(store: Store, body: dict) -> dict:
+    """POST /api/abstracts: read the missing abstracts of the papers in body["ids"] from their official pages."""
     ids = body.get("ids") if isinstance(body, dict) else None
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
         raise ValueError('send {"ids": ["paper id", ...]}')
@@ -375,10 +379,11 @@ def _chosen(store: Store, body, cap: int, where: str) -> tuple[list[Paper], str 
 
 
 def zotero_targets() -> dict:
-    """What the page's Zotero picker shows, read when it opens (only reads, as zotero.status does).
-    default: the collection the Zotero app saves to unless told otherwise (None through zotero.org);
-    libraries: [library, [[path for zotero.save, label within the library, name on its own], ...]];
-    skip: why papers the library has can't be left out, or "" if they can (zotero.missing works).
+    """What the page's Zotero picker lists. Read-only, like zotero.status.
+
+    default: the collection the app saves to when none is named (None through zotero.org);
+    libraries: [library, [[path for zotero.save, label within the library, label on its own], ...]];
+    skip: why papers already in the library can't be skipped, or "" if they can (zotero.missing works).
     Raises zotero.ZoteroError when Zotero can't be reached."""
     if key := os.environ.get("ZOTERO_API_KEY", ""):  # zotero.save goes to zotero.org, and finds collections there
         api = zotero._API(zotero.WEB, key)
@@ -411,13 +416,13 @@ def zotero_targets() -> dict:
             libraries[-1][1].append(["/".join(stack), below or "Top level", name])
     local = zotero._call(s, "GET", "/api/", headers={"Zotero-API-Version": "3"})
     skip = "" if local.ok else SKIP_OFF if local.status_code == 403 else \
-        "Skipping papers you already have needs Zotero 7."
+        "Skipping papers already in your library needs Zotero 7"
     return {"default": str(sel.get("name") or sel.get("libraryName") or ""), "libraries": libraries, "skip": skip}
 
 
 def api_zotero(store: Store, body) -> dict:
-    """Add papers to Zotero (zotero.save): to body["collection"], a path as zotero_targets lists them, or "" for
-    the collection selected in the app. body["skip"] leaves out papers the library already has (zotero.missing)."""
+    """POST /api/zotero: add papers to body["collection"] (a path as zotero_targets lists it; "" for the collection
+    selected in the app). body["skip"] leaves out papers already in the library (zotero.missing)."""
     papers, _ = _chosen(store, body, MAX_ZOTERO, "to Zotero")
     collection = body.get("collection") or None
     if collection is not None and not (isinstance(collection, str) and len(collection) <= 1000):
@@ -431,11 +436,11 @@ def api_zotero(store: Store, body) -> dict:
 
 
 def api_wiki(store: Store, body, wikis: dict[str, Path]) -> dict:
-    """Add papers to one of the wikis given when the server started (wiki.build). body["wiki"] is its label, as
-    /api/meta lists them: the browser never names a folder."""
+    """POST /api/wiki: add papers to one of the wikis given at startup (wiki.build). body["wiki"] is its label as
+    /api/meta lists it, so the browser never names a folder."""
     name = body.get("wiki") if isinstance(body, dict) else None
     if not isinstance(name, str) or name not in wikis:
-        raise ValueError("no such wiki: the page adds only to the folders given with confpapers serve --wiki DIR")
+        raise ValueError("no such wiki: the page adds only to folders given with confpapers serve --wiki DIR")
     papers, query = _chosen(store, body, MAX_WIKI, f"to {name}")
     from . import wiki
     root = wikis[name]
@@ -494,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                  "/api/zotero": lambda store, qs: zotero_targets()}.get(url.path)
         if not route:
             return self._error(404, "not found")
-        if url.path in _ACTIONS and not self.server.actions:  # (collection names are the user's business too)
+        if url.path in _ACTIONS and not self.server.actions:  # GET /api/zotero too: collection names are private
             return self._error(403, ACTIONS_OFF)
         self._run(route, parse_qs(url.query))
 
@@ -569,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
                     body = itertools.chain([next(pieces, "")], pieces)
             except ValueError as e:
                 return self._error(400, str(e))
-            except zotero.ZoteroError as e:  # Zotero isn't running, its local API is off, ...: what to do
+            except zotero.ZoteroError as e:  # something the user can fix; the message says how
                 return self._error(502, ZOTERO_DOWN if str(e) == zotero.NOT_RUNNING else str(e))
             except sqlite3.OperationalError as e:
                 traceback.print_exc()
@@ -702,11 +707,24 @@ def _warm_up(path) -> None:
         store.db.close()
 
 
+def _home(path) -> str:
+    path, home = Path(path), Path.home()
+    return "~/" + path.relative_to(home).as_posix() if home in path.parents else str(path)
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None, open_browser: bool = True, *,
-          wikis=(), remote_actions: bool = False) -> None:
+          wikis=(), remote_actions: bool = False, try_next: int = 0) -> None:
     """Serve the paper store as a web page at http://host:port/ until Ctrl-C. wikis and remote_actions: as in
-    make_server."""
-    httpd = make_server(host, port, store, wikis=wikis, remote_actions=remote_actions)
+    make_server. try_next: if the port is in use, try up to this many ports after it."""
+    for step in range(try_next + 1):
+        try:
+            httpd = make_server(host, port + step, store, wikis=wikis, remote_actions=remote_actions)
+            break
+        except OSError as e:
+            if step == try_next or "already in use" not in str(e.strerror):
+                raise
+    if step:
+        print(f"note: port {port} is in use, so using {port + step}", file=sys.stderr, flush=True)
     url = f"http://{f'[{host}]' if ':' in host else host or '127.0.0.1'}:{httpd.server_port}/"
     if not httpd.loopback:
         can = ("add papers to your Zotero and wikis, and " if httpd.actions else "") + \
@@ -715,9 +733,9 @@ def serve(host: str = "127.0.0.1", port: int = 8765, store: Store | None = None,
               f"{can}, which sends requests from this computer; host 127.0.0.1 (the default) keeps it to this "
               "computer" + ("" if httpd.actions else ", where the page can also add papers to Zotero and wikis"),
               file=sys.stderr, flush=True)
+    print(f"Serving {_home(httpd.db_path)} at {url}  (Ctrl-C to stop)", file=sys.stderr, flush=True)
     if httpd.wikis:
-        print("Adding to wikis in " + ", ".join(map(str, httpd.wikis.values())), file=sys.stderr, flush=True)
-    print(f"Browsing {httpd.db_path} at {url}  (Ctrl-C to stop)", file=sys.stderr, flush=True)
+        print("wiki: " + ", ".join(map(_home, httpd.wikis.values())), file=sys.stderr, flush=True)
     threading.Thread(target=_warm_up, args=(httpd.db_path,), daemon=True).start()
     if open_browser:
         webbrowser.open(url)
@@ -807,7 +825,7 @@ main { grid-area: main; min-width: 0; padding: 0 24px 40px; max-width: 960px; }
 #pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 4; width: 360px; max-width: calc(100vw - 20px);
   padding: 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 8px 28px rgb(0 0 0 / .16); font-size: 13px; text-align: left; font-weight: 400; }
-#selbar #pop { top: auto; bottom: calc(100% + 10px); }  /* the bar is at the bottom: it opens upwards */
+#selbar #pop { top: auto; bottom: calc(100% + 10px); }  /* the bar is at the bottom, so open upwards */
 #pophead { padding: 4px 8px 6px; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; }
 #popfilter { width: 100%; font: inherit; padding: 6px 9px; margin-bottom: 4px; border: 1px solid var(--line);
@@ -842,7 +860,7 @@ main { grid-area: main; min-width: 0; padding: 0 24px 40px; max-width: 960px; }
   font-size: 14px; box-shadow: 0 6px 20px rgb(0 0 0 / .2); opacity: 0; visibility: hidden;
   transform: translate(-50%, 10px); transition: opacity .2s, transform .2s, visibility .2s; }
 #toast.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
-body:has(#selbar:not([hidden])) #toast { bottom: 76px; }  /* above the bar, when papers are picked again */
+body:has(#selbar:not([hidden])) #toast { bottom: 76px; }  /* above the selection bar while it shows */
 #toast a { color: inherit; font-weight: 600; margin-left: 14px; text-decoration: underline;
   text-underline-offset: 3px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -985,7 +1003,7 @@ async function run(history_ = "replace", place = null, fromTyping = false) {
   list.replaceChildren(...papers.map(card));
   if (!papers.length) list.append(emptyMessage());
   counts = r.counts; drawGrid(); drawStatus(); drawNote(r.missing); drawFetch(); drawSeed(r.seed); drawExports();
-  if (pop.what === "all") closePop();  // it was for the matches of the search before
+  if (pop.what === "all") closePop();  // it was for the previous search's matches
   drawAdds();
   window.scrollTo(0, place ? place.y || 0 : 0);
   if (place && place.sel >= 0) select(place.sel, false, true);
@@ -1037,7 +1055,7 @@ function drawExports() {
     const link = el("a", "", LABEL[f] || f);
     if (f === "html" && ready && total > meta.max_html) {  // the server would refuse: one page can't hold them all
       link.className = "off";
-      link.title = `An HTML page holds at most ${num(meta.max_html)} papers. Narrow the search, or pick another format.`;
+      link.title = `An HTML export holds at most ${num(meta.max_html)} papers. Narrow the search or choose another format.`;
     } else {
       link.href = `/export?fmt=${f}${lastQs ? "&" + lastQs : ""}`;
       link.download = "";
@@ -1049,8 +1067,8 @@ function drawExports() {
 function drawNote(missing) {
   const n = $("note");
   n.hidden = !(missing && missing[0]);
-  if (!n.hidden) n.textContent = `Only titles were searched for ${num(missing[0])} of the ${plural(missing[1], "paper")} `
-    + "in these filters: their abstracts aren't stored yet (Fetch button above, or confpapers abstracts).";
+  if (!n.hidden) n.textContent = `${num(missing[0])} of ${plural(missing[1], "paper")} in these filters have no `
+    + "abstract stored, so only their titles were searched. Fetch them above or run confpapers abstracts.";
 }
 
 function drawSeed(seed) {
@@ -1059,8 +1077,8 @@ function drawSeed(seed) {
   sort.disabled = !!like;
   if (!like) return;
   const title = el("b", "", seed ? seed.title : like);
-  box.replaceChildren("Papers most like ", title, seed ? ` (${seed.venue} ${seed.year})` : "",
-                      " within the venue, year and track filters. ", button("link", "Back to search", "unlike"));
+  box.replaceChildren("Papers similar to ", title, seed ? ` (${seed.venue} ${seed.year})` : "",
+                      ", within the venue, year and track filters. ", button("link", "Back to search", "unlike"));
 }
 
 function drawFetch() {
@@ -1071,9 +1089,9 @@ function drawFetch() {
 
 function emptyMessage() {
   const d = el("li", "empty");
-  d.textContent = !meta.total ? "Nothing is stored yet. Download some papers first, e.g. confpapers sync ICLR 2024, then reload."
-    : like ? "No similar papers found: its title and abstract share no distinctive words with other papers in these "
-             + "filters. Papers without an abstract stored give little to go on."
+  d.textContent = !meta.total ? "No papers stored yet. Run confpapers sync ICLR 2024 (or another venue and year), then reload."
+    : like ? "No similar papers in these filters. Similarity comes from distinctive words in the title and abstract, "
+             + "so a paper without a stored abstract has little to match on."
     : "No papers match. Try fewer words, OR, a prefix like learn*, or fewer filters.";
   return d;
 }
@@ -1086,22 +1104,22 @@ function card(p) {
   if (meta.actions) {  // ticked papers can be added to Zotero or a wiki
     const box = el("input", "pick");
     box.type = "checkbox"; box.checked = picked.has(p.id); box.dataset.act = "pick";
-    box.title = "Pick this paper to add it to Zotero or a wiki (x)";
+    box.title = "Pick to add to Zotero or a wiki (x)";
     box.setAttribute("aria-label", "Pick this paper");
     top.append(box);
   }
   top.append(el("span", "venue", `${p.venue} ${p.year}`));
   if (["oral", "spotlight"].includes(p.presentation)) top.append(el("span", "badge", p.presentation));
   if (p.track && !["main", "findings"].includes(p.track)) top.append(el("span", "", p.track));
-  if (p.citations != null) top.append(el("span", "", `cited ${num(p.citations)}×`));
+  if (p.citations != null) top.append(el("span", "", plural(p.citations, "citation")));
   const h = el("h3");
   const tb = button("title", p.title, "abs");
   tb.setAttribute("aria-expanded", "false");
-  tb.title = "Show the abstract (o)";
+  tb.title = "Show abstract (o)";
   h.append(tb);
   const au = el("div", "authors"), rest = el("span", "rest");
   rest.hidden = true;
-  if (!p.authors.length) au.append(el("span", "", "authors unknown"));
+  if (!p.authors.length) au.append(el("span", "", "Authors unknown"));
   p.authors.forEach((name, i) => {
     const box = i < AUTHORS_SHOWN ? au : rest, link = el("a", "", name);
     link.href = "?" + new URLSearchParams({a: name});
@@ -1122,7 +1140,7 @@ function card(p) {
   actions.append(button("link", "Similar", "similar"));
   links.append(actions, ...lookups);
   const abs = el("p", "abstract" + (p.abstract ? "" : " muted"), p.abstract ||
-    (p.fetchable ? "No abstract stored yet. Use the Fetch button above to read it from the official page."
+    (p.fetchable ? "No abstract stored yet. Use Fetch above to read it from the official page."
                  : "No abstract available."));
   abs.hidden = true;
   li.append(top, h, au, links, abs);
@@ -1376,7 +1394,7 @@ function listed() {
     else {
       const box = el("input"); box.type = "checkbox"; box.id = "skip"; box.checked = remembered().skip !== false;
       box.addEventListener("change", () => remember({skip: box.checked}));
-      const label = el("label"); label.append(box, " Leave out papers already in my library");
+      const label = el("label"); label.append(box, " Skip papers already in your library");
       foot.append(label);
     }
   }
@@ -1397,9 +1415,9 @@ function drawList(keep = false) {
     if (d.title) li.title = d.title;
     items.push(li);
   });
-  if (pop.loading) items.push(el("li", "note", "Reading your Zotero collections…"));
+  if (pop.loading) items.push(el("li", "note", "Loading Zotero collections…"));
   else if (!pop.rows.length && (f || !$("popmsg").childNodes.length))
-    items.push(el("li", "note", f ? `Nothing matches “${f}”` : "Nowhere to add to"));
+    items.push(el("li", "note", f ? `Nothing matches “${f}”` : "No collections found"));
   $("poplist").replaceChildren(...items);
   activate(keep ? Math.min(pop.on, pop.rows.length - 1) : pop.rows.length ? 0 : -1);
 }
@@ -1416,8 +1434,8 @@ function activate(i) {
   }
 }
 
-// Add the papers to d at once: from the popover (what: what it was opened for), or without one (a wiki of its own,
-// or z). Problems, and the question past the cap, are shown in the popover, opened if need be.
+// Add the papers to d at once: from the popover (what: what it was opened for), or without one (the only wiki, or
+// the z key). Errors, and the confirmation past the cap, show in the popover, which opens if need be.
 async function add(d, what = pop.to ? pop.what : "picked", confirmed = false) {
   const n = count(what), ids = what === "picked" ? [...picked] : null;
   if (busy || !n) return;
@@ -1466,7 +1484,7 @@ function added(d, r) {
   }
   const had = r.skipped ? ` · ${num(r.skipped)} already in your library` : "";
   if (r.added) return [`Added ${plural(r.added, "paper")} to ${d.name}${had}`];
-  return [!r.skipped ? "Nothing added" : r.skipped === 1 ? "It's already in your library"
+  return [!r.skipped ? "Nothing added" : r.skipped === 1 ? "The paper is already in your library"
     : `All ${num(r.skipped)} are already in your library`];
 }
 
@@ -1478,7 +1496,7 @@ function toast(text, link = "") {
   }
   t.classList.add("show");
   $("live").textContent = "";
-  setTimeout(() => { $("live").textContent = text; }, 50);  // (a new text is announced even if it's the same)
+  setTimeout(() => { $("live").textContent = text; }, 50);  // cleared first, so a repeated message is announced
   hideToast(6000);
 }
 function hideToast(ms) {
@@ -1486,7 +1504,7 @@ function hideToast(ms) {
   toastTimer = setTimeout(() => $("toast").classList.remove("show"), ms);
 }
 
-// z: add the picked papers, or the selected one, where papers went to in Zotero last; the first time, ask where.
+// z: add the picked papers, or the selected one, to the last Zotero collection used; the first time, ask where.
 function again(li) {
   if (busy) return;
   closePop();
@@ -1600,7 +1618,7 @@ document.addEventListener("keydown", e => {
 
 (async () => {
   const m = await get("/api/meta");
-  if (!m || m.error) return setStatus(m ? m.error : "Can't load", true);
+  if (!m || m.error) return setStatus(m ? m.error : "Stopped", true);
   meta = m;
   for (const tr of meta.tracks) t.append(new Option(tr, tr));
   for (const so of meta.sorts) sort.append(new Option(SORT_LABEL[so] || so, so));
@@ -1648,8 +1666,8 @@ _HTML = """<!doctype html>
   <div id="grid"></div>
   <div class="keys"><kbd>/</kbd> search &nbsp;<kbd>j</kbd> <kbd>k</kbd> move &nbsp;<kbd>o</kbd> abstract<br>
     <kbd>p</kbd> PDF &nbsp;<kbd>u</kbd> paper page &nbsp;<kbd>b</kbd> copy BibTeX<br>
-    <kbd>s</kbd> similar papers &nbsp;<kbd>esc</kbd> leave a box<span id="pickkey" hidden><br>
-    <kbd>x</kbd> pick &nbsp;<kbd>z</kbd> add picks to Zotero again</span></div>
+    <kbd>s</kbd> similar papers &nbsp;<kbd>esc</kbd> leave a field<span id="pickkey" hidden><br>
+    <kbd>x</kbd> pick &nbsp;<kbd>z</kbd> add to the last Zotero collection</span></div>
 </aside>
 </form>
 <main>
@@ -1666,7 +1684,7 @@ _HTML = """<!doctype html>
     <input id="popfilter" type="search" autocomplete="off" role="combobox" aria-controls="poplist"
       aria-expanded="true" aria-autocomplete="list" aria-label="Filter">
     <div id="popmsg" role="alert"></div>
-    <ul id="poplist" role="listbox" tabindex="-1" aria-label="Where to add them"></ul>
+    <ul id="poplist" role="listbox" tabindex="-1" aria-label="Destinations"></ul>
     <div id="popfoot"></div>
   </div>
   <p id="seed" hidden></p>
@@ -1677,7 +1695,7 @@ _HTML = """<!doctype html>
   <div id="selbar" role="region" aria-label="Picked papers" hidden>
     <span id="selcount"></span>
     <span class="drop"><button type="button" class="link" id="tozot" aria-haspopup="listbox" aria-expanded="false"
-      title="Add the picked papers to a Zotero collection (z: to the last one)">Add to Zotero ▴</button></span>
+      title="Add the picked papers to a Zotero collection (z: the last one used)">Add to Zotero ▴</button></span>
     <span class="drop"><button type="button" class="link" id="towiki" aria-expanded="false"></button></span>
     <button type="button" class="link" id="pickall"></button>
     <button type="button" class="link" id="unpick">Clear</button>

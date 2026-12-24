@@ -1,4 +1,4 @@
-"""Output formats."""
+"""Export formats for papers (JSON, JSON Lines, CSV, BibTeX, RIS, Markdown, HTML, text) and trend tables."""
 from __future__ import annotations
 
 import csv
@@ -37,14 +37,14 @@ _EMNLP_JOINT = {  # years EMNLP was held jointly with another conference, as the
 _ACL = "Association for Computational Linguistics"
 
 
-# Control and bidi characters (newlines and tabs are fine). Stored text comes from many sites; an exported file
-# shouldn't be able to move the cursor or reorder text when someone prints it in a terminal.
+# Control and bidi characters, except newline and tab. Stored text comes from many sites; an exported file
+# shouldn't be able to move the cursor or reorder text when printed in a terminal.
 _UNSAFE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _TEXT = ("venue", "title", "abstract", "track", "url", "pdf", "page", "source", "id", "presentation", "doi")
 
 
 def _safe(ps: list[Paper]) -> list[Paper]:
-    """The papers, with copies of any whose text has control or bidi characters, those taken out."""
+    """The papers, with any that contain control or bidi characters replaced by a copy without them."""
     out = []
     for p in ps:
         texts = [p.venue, p.title, p.abstract, p.track, p.url, p.pdf, p.page, p.source, p.id, p.presentation, p.doi,
@@ -63,8 +63,8 @@ def _ordinal(n: int) -> str:
 
 
 def proceedings(p: Paper) -> dict[str, str]:
-    """Where the paper was published, in the form each venue's own citations use: booktitle and, when known,
-    volume, series and publisher. Empty for anything that isn't one of the conferences."""
+    """Where the paper was published, as each venue's own citations write it: booktitle and, when known,
+    volume, series and publisher. Empty for venues other than the supported conferences."""
     v, y = p.venue, p.year
     if v == "ICML":
         out = {"booktitle": f"Proceedings of the {_ordinal(y - 1983)} International Conference on Machine Learning",
@@ -77,7 +77,7 @@ def proceedings(p: Paper) -> dict[str, str]:
     if v in ("CVPR", "ICCV"):
         name = ("Conference on Computer Vision and Pattern Recognition" if v == "CVPR" else
                 "International Conference on Computer Vision")
-        return {"booktitle": f"Proceedings of the {'IEEE/CVF' if y >= 2019 else 'IEEE'} {name} ({v})"}  # CVF from 2019
+        return {"booktitle": f"Proceedings of the {'IEEE/CVF' if y >= 2019 else 'IEEE'} {name} ({v})"}
     if v == "ECCV":
         return {"booktitle": "Proceedings of the European Conference on Computer Vision (ECCV)"}
     if v == "EMNLP":
@@ -102,9 +102,8 @@ def _row(p: Paper, fields: list[str]) -> dict:
 
 
 def record(p: Paper, fields: list[str]) -> dict:
-    """A paper as the JSON and JSON Lines exports write it: the fields asked for (FIELDS, plus the OPTIONAL ones some
-    paper in the list has), then doi, cite_key (the BibTeX key the paper gets when exported on its own), code (the
-    code links in its abstract, as display.paper_links finds them) and has_abstract, which save a program a lookup."""
+    """A paper as the JSON and JSON Lines exports write it: `fields`, then doi, cite_key (its BibTeX key when
+    exported on its own), code (code links found in its abstract) and has_abstract."""
     r = _row(p, fields)
     r.setdefault("doi", p.doi or "")
     r["cite_key"] = bib_key(p)
@@ -114,18 +113,21 @@ def record(p: Paper, fields: list[str]) -> dict:
 
 
 def as_json(ps: list[Paper]) -> str:
+    """A JSON array of records (see record)."""
     ps = _safe(ps)
     fields = _fields(ps)
     return json.dumps([record(p, fields) for p in ps], ensure_ascii=False, indent=2) + "\n"
 
 
 def as_jsonl(ps: list[Paper]) -> str:
+    """JSON Lines: one record per line (see record)."""
     ps = _safe(ps)
     fields = _fields(ps)
     return "".join(json.dumps(record(p, fields), ensure_ascii=False) + "\n" for p in ps)
 
 
 def as_csv(ps: list[Paper]) -> str:
+    """CSV with a header row; authors are joined with "; "."""
     ps = _safe(ps)
     fields = _fields(ps)
     buf = io.StringIO()
@@ -151,9 +153,8 @@ _TAG_START = re.compile(r"<(?=[A-Za-z/!?])")
 
 
 def as_md(ps: list[Paper], abstracts: bool = True, start: int = 1) -> str:
-    """A reading list in plain Markdown that reads the same raw, on GitHub, in Obsidian, VS Code or Slack: a
-    numbered heading per paper (linked title), a line with venue, year and authors, a line of links, and the
-    abstract as a quote. start: the first paper's number."""
+    """A Markdown reading list that reads well raw or rendered: a numbered heading per paper (linked title), a
+    line with venue, year and authors, a line of links, and the abstract as a quote. start: the first number."""
     ps = _safe(ps)
     out = []
     for i, p in enumerate(ps, start):
@@ -182,7 +183,7 @@ def as_md(ps: list[Paper], abstracts: bool = True, start: int = 1) -> str:
 # ---------------------------------------------------------------- BibTeX
 
 _SUFFIX = {"jr", "sr", "ii", "iii", "iv"}
-# Words that say nothing about what a paper is about, skipped when choosing its key word.
+# Words that say nothing about a paper's topic, skipped when choosing its key word.
 _FILLER = {"towards", "toward", "with", "from", "into", "onto", "upon", "over", "about", "beyond", "through",
            "without", "within", "when", "what", "where", "which", "while", "does", "this", "that", "these", "those",
            "their", "your"}
@@ -207,17 +208,18 @@ def _key_words(title: str):
 
 
 def bib_key(p: Paper, words: int = 1) -> str:
-    """Google Scholar style: first author's last name, year, and the first title word of four or more letters
-    that isn't filler such as "towards" or "with" (vaswani2017attention). words=2 adds the next such word."""
+    """Google Scholar style key: first author's last name, year, and the first title word of four or more
+    letters that isn't filler such as "towards" (vaswani2017attention). words=2 adds the next such word."""
     return _key_head(p) + ("".join(itertools.islice(_key_words(p.title), words)) or "paper")
 
 
 def _bib_keys(ps: list[Paper]) -> list[str]:
-    """Unique keys, each a function of its own paper. A paper's key is bib_key(p) unless another paper in the
-    list has the same one; then each of them takes its next title words, up to three, until they differ
-    (lee2024learningthings and lee2024learningother, never a letter that depends on how many others there are).
-    Only papers whose first three key words are the same get b, c, ... after the first by id. The list's order
-    never changes a key."""
+    """Unique keys that depend only on each paper, not on the list's order.
+
+    A paper's key is bib_key(p) unless another paper in the list has the same one; then each of them adds title
+    words, up to three, until they differ (lee2024learningthings, lee2024learningother). Only papers whose first
+    three key words are the same get b, c, ... after the first by id.
+    """
     n = [1] * len(ps)
     keys = [bib_key(p) for p in ps]
     words: dict[int, tuple[str, ...]] = {}  # the key words a key may use, only for papers that share a key
@@ -299,6 +301,7 @@ def _bib_entries(ps: list[Paper]) -> list[str]:
 
 
 def as_bibtex(ps: list[Paper]) -> str:
+    """BibTeX entries with unique keys: @inproceedings for the conferences, @misc for anything else."""
     ps = _safe(ps)
     return "\n".join(_bib_entries(ps))
 
@@ -306,6 +309,7 @@ def as_bibtex(ps: list[Paper]) -> str:
 # ---------------------------------------------------------------- RIS (Zotero, EndNote, Mendeley)
 
 def as_ris(ps: list[Paper]) -> str:
+    """RIS records (CPAPER for the conferences, GEN for anything else)."""
     ps = _safe(ps)
     out = []
     for p in ps:
@@ -326,8 +330,8 @@ def as_ris(ps: list[Paper]) -> str:
 # ---------------------------------------------------------------- plain text
 
 def as_text(ps: list[Paper], query: str = "", style: str = "cards") -> str:
-    """Cards in plain text (venue and year, title, authors, abstract snippet, links); the
-    terminal version with colours and clickable links is display.show."""
+    """Cards in plain text: venue and year, title, authors, abstract snippet, links. display.show prints them
+    with colors and clickable links."""
     ps = _safe(ps)
     return render(ps, query=query, style=style, numbered=False)
 
@@ -367,6 +371,7 @@ def trend_json(rows: list[tuple[str, int, int, int]]) -> str:
 
 
 def trend_csv(rows: list[tuple[str, int, int, int]]) -> str:
+    """Store.trend() rows as CSV: venue, year, papers (matching), total and share (a fraction)."""
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["venue", "year", "papers", "total", "share"])
@@ -382,8 +387,8 @@ EXTENSIONS = {".json": "json", ".jsonl": "jsonl", ".csv": "csv", ".bib": "bibtex
 
 
 def format_papers(fmt: str, ps: list[Paper], query: str = "", author: str = "") -> str:
-    """Papers in one of FORMATS. The formats meant for reading (text, html) also use the query and author
-    searched for: html highlights them and names the page after the query, text picks the abstract snippet."""
+    """Papers in one of FORMATS. The text and html formats also use the query and author: html highlights them
+    and titles the page after the query; text picks the abstract snippet around the matches."""
     ps = _safe(ps)
     if fmt == "html":
         return as_html(ps, query=query, author=author)

@@ -1,7 +1,7 @@
-"""Showing papers to people: links, terminal output, HTML, and a list type that looks good in Jupyter.
+"""Presenting papers: links, terminal output, HTML, and a list type that renders as a table in Jupyter.
 
-Nothing here touches the network or the store: every function takes Paper objects (anything with the same
-attributes works) and returns text. Optional fields (presentation, doi, citations) are read with getattr.
+Nothing here touches the network or the store. Every function takes Paper objects (or anything with the same
+attributes) and returns text; optional fields (presentation, doi, citations) are read with getattr.
 
     paper_links(p)          [(label, url)]: paper page, PDF, OpenReview, arXiv, DOI, code found in the
                             abstract, and title searches on Google Scholar, Semantic Scholar and arXiv
@@ -33,7 +33,7 @@ _CONTROL = re.compile(f"[{_UNSAFE}]")
 def clean(s) -> str:
     """Text that is safe to print: no control characters, single spaces."""
     s = str(s or "")
-    if s.isprintable() and "  " not in s:  # the usual case; isprintable() is False for any control or format char
+    if s.isprintable() and "  " not in s:  # fast path: isprintable() is False for any control or format char
         return s.strip()
     return squash(_CONTROL.sub(" ", s))
 
@@ -42,8 +42,11 @@ _HTTP = re.compile(r"https?://[^\s<>\"'`\\^{}|]+", re.I)
 
 
 def safe_url(url) -> str:
-    """The URL if it is a plain http(s) URL, else ''. Keeps javascript:, data: and friends out of links, and
-    refuses any URL with a character that isn't printable (control, bidi, zero-width), so it is safe to print."""
+    """Return url if it is a plain http(s) URL, else ''.
+
+    This keeps javascript: and data: URLs out of links, and rejects any URL with a non-printable character
+    (control, bidi, zero-width), so the result is safe to print.
+    """
     url = str(url or "").strip()
     return url if url.isprintable() and _HTTP.fullmatch(url) else ""
 
@@ -70,8 +73,9 @@ def _text_links(text: str) -> list[tuple[str, str]]:
     text = text or ""
     if not text.isprintable():  # a URL ends at any control, bidi or zero-width character
         text = "".join(c if c.isprintable() else " " for c in text)
+    # split, because PDF extraction sometimes glues two URLs together
     found = [u for m in _IN_TEXT.finditer(text) for u in re.split(r"(?<=.)(?=https?://)", m.group(0))]
-    for url in found:  # (split because PDF extraction sometimes glues two URLs together)
+    for url in found:
         while url and url[-1] in ".,;:!?*'\"" or (url.endswith(")") and url.count("(") < url.count(")")):
             url = url[:-1]
         host = _HOST.match(url)
@@ -116,7 +120,7 @@ def _links(p, search: bool = True) -> list[tuple[str, str, str]]:
     url, pdf, page = safe_url(p.url), safe_url(p.pdf), safe_url(getattr(p, "page", ""))
     fields = " ".join((url, pdf, page))
     forum, arxiv = _OPENREVIEW.search(fields), _ARXIV.search(fields)
-    doi = _DOI.fullmatch(clean(getattr(p, "doi", "")))  # (a DOI with control characters in it doesn't match)
+    doi = _DOI.fullmatch(clean(getattr(p, "doi", "")))  # a DOI with control characters in it doesn't match
     if not arxiv and doi:
         arxiv = _ARXIV_DOI.fullmatch(doi[1])
     if url:
@@ -173,9 +177,9 @@ def records_json(papers, lines: bool = False) -> str:
 
 # ---------------------------------------------------------------- shared formatting
 
-# Badge colors as xterm-256 indexes, with the same color in hex for HTML. White text reads on all of them.
-# These are deliberately not plot.venue_color's chart palette: a terminal has only 256 fixed colors and the
-# badge must carry white text on any background, while chart colors are hex values tuned for the chart's cards.
+# Badge colors as xterm-256 indexes, with the same color in hex for HTML; white text reads on all of them.
+# plot.venue_color has its own palette: a terminal has only 256 fixed colors, while chart colors are tuned for
+# the chart's cards.
 _XTERM = {25: "#005faf", 91: "#8700af", 30: "#008787", 124: "#af0000", 130: "#af5f00", 28: "#008700",
           162: "#d70087", 96: "#875f87", 24: "#005f87", 58: "#5f5f00", 60: "#5f5f87", 66: "#5f8787",
           95: "#875f5f", 101: "#87875f", 239: "#4e4e4e", 23: "#005f5f"}
@@ -216,8 +220,8 @@ def _cites(p) -> str:
 
 
 def short_authors(authors, keep=(), most: int = 6) -> list[str | None]:
-    """Up to `most` names. Longer lists keep the first few, any names in `keep` (indexes), and the last
-    author, where the senior author usually is, with None for each gap."""
+    """Up to `most` names. Longer lists keep the first few, any names in `keep` (indexes) and the last author
+    (usually the senior one), with None for each gap."""
     names = [clean(a) for a in authors or [] if clean(a)]
     if len(names) <= most:
         return names
@@ -246,12 +250,12 @@ def _author_hits(authors, author_query) -> set[int]:
 
 
 def summary(papers) -> str:
-    """'ICLR 2024 (12), NeurIPS 2024 (3)': how many papers from each venue-year, conferences first."""
+    """Papers per venue-year, conferences first, e.g. 'ICLR 2024 (12), NeurIPS 2024 (3)'."""
     counts: dict[tuple[str, int], int] = {}
     for p in papers:
         key = (_SHORT_VENUE.get(clean(p.venue).lower(), clean(p.venue)), p.year or 0)
         counts[key] = counts.get(key, 0) + 1
-    rank = {v: i for i, v in enumerate(_VENUE_COLOR)}  # conferences in the usual order, then the most common
+    rank = {v: i for i, v in enumerate(_VENUE_COLOR)}  # conferences in the usual order, then by count
     keys = sorted(counts, key=lambda k: (rank.get(k[0], len(rank)), 0 if k[0] in rank else -counts[k], k))
     parts = [f"{' '.join(x for x in (v, str(y) if y else '') if x) or '?'} ({counts[v, y]:,})" for v, y in keys]
     more = f", +{len(parts) - 8} more" if len(parts) > 8 else ""
@@ -275,7 +279,7 @@ def _word(w: str, prefix: bool) -> str:
 
 
 def highlighter(query: str) -> re.Pattern | None:
-    """A regex finding the query's words and phrases in text (excluded and NOT terms left out), or None."""
+    """Regex that finds the query's words and phrases in text (not its excluded or NOT terms), or None."""
     keep, _ = split_query(query or "")
     pats, skip = [], False
     for tok in re.findall(r'"[^"]*"\*?|[()]|[^\s()"]+', keep):
@@ -308,8 +312,8 @@ def _marks(text: str, hl: re.Pattern | None) -> list[tuple[int, int]]:
 
 
 def snippet(text: str, hl: re.Pattern | None = None, budget: int = 280) -> str:
-    """About `budget` characters of text. It starts at the beginning, unless the query's first match would
-    be cut off: then it starts at the sentence with the most different matched words. Cuts are marked …"""
+    """About `budget` characters of text, cuts marked with "…". It starts at the beginning unless the query's
+    first match would be cut off; then it starts at the sentence with the most distinct matched words."""
     text = clean(text)
     if len(text) <= budget:
         return text
@@ -332,12 +336,12 @@ def snippet(text: str, hl: re.Pattern | None = None, budget: int = 280) -> str:
 # ---------------------------------------------------------------- terminal
 
 _OSC8_PROGRAMS = {"iTerm.app", "WezTerm", "vscode", "ghostty", "Hyper", "Tabby", "rio"}
-_OSC8_SAFE = "".join(map(chr, range(0x21, 0x7f)))  # printable ASCII but space: left as is in a link target
+_OSC8_SAFE = "".join(map(chr, range(0x21, 0x7f)))  # printable ASCII except space: kept as is in a link target
 
 
 def use_color(mode: str = "auto", file=None) -> bool:
     """Whether to write escape codes: 'always', 'never', or 'auto' (a terminal, no NO_COLOR, TERM not dumb).
-    FORCE_COLOR turns 'auto' on even for pipes; an explicit mode beats both variables."""
+    FORCE_COLOR turns 'auto' on even for pipes; an explicit mode overrides both variables."""
     if mode in ("always", True):
         return True
     if mode in ("never", False):
@@ -354,7 +358,7 @@ def use_color(mode: str = "auto", file=None) -> bool:
 
 
 def supports_hyperlinks(file=None, env=None) -> bool:
-    """Whether the terminal turns OSC 8 escapes into clickable links. FORCE_HYPERLINK=1/0 overrides."""
+    """Whether the terminal shows OSC 8 escapes as clickable links. FORCE_HYPERLINK=1/0 overrides."""
     env = os.environ if env is None else env
     forced = env.get("FORCE_HYPERLINK")
     if forced is not None:
@@ -371,8 +375,8 @@ def supports_hyperlinks(file=None, env=None) -> bool:
 
 
 def terminal_width(file=None, color: bool = False, cap: int = 100) -> int | None:
-    """Columns to wrap at: the terminal's width (at most `cap`, for readable lines), or None (no wrapping)
-    when writing to a pipe or file, unless color was forced, in which case stderr's terminal is asked."""
+    """Columns to wrap at: the terminal's width (at most `cap`), or None (no wrapping) for a pipe or file.
+    With color forced, stderr's terminal is asked instead."""
     for f in [file or sys.stdout] + ([sys.stderr] if color else []):
         if getattr(f, "isatty", lambda: False)():
             try:
@@ -395,8 +399,8 @@ class _Ansi:
         return f"\x1b[{code}m{text}\x1b[0m" if self.color and code and text else text
 
     def link(self, text: str, url: str) -> str:
-        """text as an OSC 8 hyperlink to url. The target is percent-encoded down to printable ASCII, as the
-        OSC 8 convention asks, so nothing in it can end the escape early or start another."""
+        """text as an OSC 8 hyperlink to url. The target is percent-encoded to printable ASCII, as the OSC 8
+        convention requires, so nothing in it can end the escape early or start another."""
         if not (self.hyperlinks and url and text):
             return text
         return f"\x1b]8;;{quote(url, safe=_OSC8_SAFE)}\x1b\\{text}\x1b]8;;\x1b\\"
@@ -528,9 +532,9 @@ def _card(st: _Ansi, p, num: str, indent: int, width: int | None, hl, author_que
 
 
 def _compact(st: _Ansi, p, num: str, width: int | None, hl) -> str:
-    """One line: badge, title, first author, citations. The paper's URL (or, without one, its most direct link)
-    ends the line in plain text output. On a terminal the title links to it; where links aren't clickable,
-    the URL follows on a line of its own instead, so it is always there to open."""
+    """One line: badge, title, first author, citations. In plain text the paper's URL (or its most direct link)
+    ends the line. On a terminal the title links to it; where links aren't clickable, the URL goes on the next
+    line."""
     head, hw = st.head(p, 18)
     names = [clean(a) for a in p.authors or [] if clean(a)]
     who = (names[0] + (" et al." if len(names) > 2 else f" and {names[1]}" if len(names) == 2 else "")) if names else ""
@@ -585,7 +589,7 @@ def render(papers, *, query: str = "", author: str = "", style: str = "cards", s
 def show(papers, *, query: str = "", author: str = "", style: str = "cards", start: int = 1,
          color: str = "auto", file=None) -> None:
     """Print papers for reading: colors, wrapping and clickable links on a terminal, plain text elsewhere.
-    color is 'auto' (honours NO_COLOR and FORCE_COLOR), 'always' or 'never'."""
+    color is 'auto' (honors NO_COLOR and FORCE_COLOR), 'always' or 'never'."""
     file = file or sys.stdout
     ansi = use_color(color, file)
     file.write(render(papers, query=query, author=author, style=style, start=start, color=ansi,
@@ -731,8 +735,8 @@ def _card_html(p, i: int, hl, author_query: str, bib: str) -> str:
 
 def as_html(papers, title: str = "", query: str = "", author: str = "") -> str:
     """One self-contained HTML page: every paper with its badges, links, abstract and BibTeX, a filter box,
-    light and dark themes. All text is escaped and a Content-Security-Policy only lets the page's own
-    script run, so titles or abstracts can't inject anything. The same papers give the same bytes."""
+    and light and dark themes. All text is escaped and a Content-Security-Policy allows only the page's own
+    script, so titles or abstracts can't inject anything. The output is deterministic."""
     import base64
     import hashlib
 
@@ -794,7 +798,7 @@ border-radius:5px;margin-top:3px;opacity:.85}
 
 
 def html_table(papers, query: str = "", author: str = "", limit: int = 50) -> str:
-    """A compact HTML table of papers for notebooks: badge, linked title, authors, links, abstract on demand."""
+    """Compact HTML table of papers for notebooks: badge, linked title, authors, links, collapsible abstract."""
     papers = list(papers)
     hl = highlighter(query)
     rows = []
@@ -828,9 +832,8 @@ def html_table(papers, query: str = "", author: str = "", limit: int = 50) -> st
 # ---------------------------------------------------------------- Results
 
 class Results(list):
-    """A list of papers that presents itself well: a table in Jupyter, a readable listing in a Python shell,
-    and methods to export or save. It is a real list, so indexing, len(), loops and slicing work as usual
-    (slices are Results too).
+    """A list of papers that renders as a table in Jupyter and a readable listing in a Python shell, with
+    methods to export and save. It is a real list; slices are Results too.
 
     >>> ps = Results(papers, query="diffusion")
     >>> ps.show()                       # cards in the terminal, with links
@@ -868,6 +871,7 @@ class Results(list):
         show(self, query=self.query, author=self.author, style=style, color=color, file=file)
 
     def summary(self) -> str:
+        """Papers per venue-year, e.g. 'ICLR 2024 (12), NeurIPS 2024 (3)'."""
         return summary(self)
 
     def links(self, search: bool = False) -> list[list[tuple[str, str]]]:
@@ -880,14 +884,17 @@ class Results(list):
         return pd.DataFrame([p.to_dict() for p in self])
 
     def to_bibtex(self) -> str:
+        """BibTeX entries with unique keys."""
         from .export import as_bibtex
         return as_bibtex(self)
 
     def to_ris(self) -> str:
+        """RIS records, for Zotero, EndNote or Mendeley."""
         from .export import as_ris
         return as_ris(self)
 
     def to_csv(self) -> str:
+        """CSV with a header row; authors are joined with "; "."""
         from .export import as_csv
         return as_csv(self)
 
@@ -896,10 +903,12 @@ class Results(list):
         return records_json(self)
 
     def to_markdown(self) -> str:
+        """A Markdown reading list."""
         from .export import as_md
         return as_md(self)
 
     def to_html(self, title: str = "") -> str:
+        """A self-contained HTML page (see as_html)."""
         return as_html(self, title, self.query, self.author)
 
     def save(self, path, fmt: str | None = None):
@@ -923,20 +932,22 @@ class Results(list):
         return Results(missing(self, read_bib(bib)), self.query, self.author)
 
     def append_to(self, bib) -> Results:
-        """Add the papers a .bib file doesn't have yet (see not_in) at its end, under keys it doesn't use; the
-        rest of the file is kept byte for byte, and it is created if it doesn't exist. Returns the papers added."""
+        """Append the papers a .bib file doesn't have yet (see not_in), under keys it doesn't use, and return them.
+        The rest of the file is kept byte for byte; a missing file is created."""
         from .refs import append_bib
         return Results(append_bib(bib, self)[0], self.query, self.author)
 
     def not_in_zotero(self, **kw) -> Results:
-        """The papers your Zotero library doesn't have yet (read through Zotero 7's local API, or zotero.org with
-        ZOTERO_API_KEY or api_key=)."""
+        """The papers your Zotero library doesn't have yet, read through Zotero 7's local API, or zotero.org with
+        ZOTERO_API_KEY or api_key=."""
         from .zotero import missing
         return Results(missing(self, **kw), self.query, self.author)
 
     def to_zotero(self, collection: str | None = None, **kw):
-        """Save the papers to Zotero: to the running Zotero app (into collection, a name or "Parent/Child",
-        else the collection selected there), or to zotero.org when ZOTERO_API_KEY or api_key= is set. Returns
-        zotero.Saved: count, where, and failed [(paper, why)]. Raises zotero.ZoteroError saying what to fix."""
+        """Save the papers to Zotero: the running app, or zotero.org when ZOTERO_API_KEY or api_key= is set.
+
+        collection: a name or "Parent/Child"; without one, the collection selected in the app. Returns zotero.Saved
+        (count, where, failed as [(paper, why)]). Raises zotero.ZoteroError saying what to fix.
+        """
         from .zotero import save
         return save(self, collection, **kw)

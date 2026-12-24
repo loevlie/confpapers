@@ -25,6 +25,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/loevlie/confpapers"
+Documentation = "https://github.com/loevlie/confpapers/blob/main/docs/guide.md"
+Repository = "https://github.com/loevlie/confpapers"
 Issues = "https://github.com/loevlie/confpapers/issues"
 
 [project.optional-dependencies]

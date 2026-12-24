@@ -33,6 +33,7 @@ fn strip_tex(s: &str, repl: &str) -> String {
     out
 }
 
+/// Whether a title is normalised here rather than in Python: plain ASCII without '&'.
 fn simple(title: &str) -> bool {
     title.is_ascii() && !title.contains('&')
 }
@@ -126,17 +127,20 @@ fn quick_ratio(a: &[char], b: &[char]) -> f64 {
     2.0 * matched as f64 / total as f64
 }
 
+/// ratio(a, b): difflib.SequenceMatcher(None, a, b, autojunk=False).ratio().
 #[pyfunction]
 fn ratio(a: &str, b: &str) -> f64 {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     ratio_chars(&a, &b, &mut Vec::new(), &mut Vec::new())
 }
 
+/// loose(title): citations._loose of a simple title, or None for Python to compute.
 #[pyfunction]
 fn loose(title: &str) -> Option<String> {
     simple(title).then(|| loose_ascii(title))
 }
 
+/// words(title): citations._words of a simple title, sorted, or None for Python to compute.
 #[pyfunction]
 fn words(title: &str) -> Option<Vec<String>> {
     simple(title).then(|| {
@@ -181,6 +185,7 @@ fn intern<'a>(list: &'a [String], vocab: &mut FxHashMap<&'a str, u32>, names: &m
     v
 }
 
+/// Each title's words: the ones Python passed, else computed here.
 fn word_lists(titles: &[String], pre_words: &[Option<Vec<String>>]) -> Vec<Vec<String>> {
     titles
         .par_iter()
@@ -300,6 +305,7 @@ fn near_impl(work_years: &[Option<i64>], work_titles: &[String], work_loose: &[O
         .collect()
 }
 
+/// The number of ids two sorted, deduplicated lists share.
 fn sorted_overlap(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut n) = (0, 0, 0);
     while i < a.len() && j < b.len() {

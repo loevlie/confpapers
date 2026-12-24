@@ -139,14 +139,17 @@ def _parallel(fn, items: list) -> list:
 # ---------------------------------------------------------------- works
 
 def short_id(work: dict) -> str:
+    """The work's OpenAlex id without the URL: "W2963403868"."""
     return work["id"].rsplit("/", 1)[-1]
 
 
 def venue_of(work: dict) -> str:
+    """The name of the venue OpenAlex files the work under, or ""."""
     return squash(((work.get("primary_location") or {}).get("source") or {}).get("display_name") or "")
 
 
 def describe(work: dict) -> str:
+    """One line for a work: title (year, venue, citations) [id]."""
     bits = [str(work.get("publication_year") or "?"), venue_of(work), f"{work.get('cited_by_count', 0):,} citations"]
     return f"{work['display_name']} ({', '.join(b for b in bits if b)}) [{short_id(work)}]"
 
@@ -171,6 +174,7 @@ def _row(w: dict) -> dict:
 
 
 def to_paper(row: dict) -> Paper:
+    """A compact row (_row) as a Paper with source "openalex"."""
     return Paper(row["venue"], row["year"], row["title"], row.get("authors", []), row.get("abstract", ""), track="",
                  url=row["url"] or row["doi"] or "https://openalex.org/" + row["id"], pdf=row["pdf"],
                  source="openalex", id=row["id"], citations=row["cites"])
@@ -186,13 +190,14 @@ def _fresh(store) -> str:
 
 def _load(store, key: str):
     """(total, data) cached under key in the last CACHE_DAYS days, or None. Entries are zlib-compressed JSON;
-    plain-text ones come from older versions (raw OpenAlex records) and are ignored, then dropped by _save."""
+    an entry stored any other way is ignored here and dropped by _save."""
     row = store.db.execute("SELECT total, data FROM citing WHERE key=? AND at>?", (key, _fresh(store))).fetchone()
     return (row[0], json.loads(zlib.decompress(row[1]))) if row and isinstance(row[1], bytes) else None
 
 
 def _save(store, key: str, total: int, data, keep_date: bool = False) -> None:
-    """Cache data under key. Drops expired and old-format entries, then the oldest beyond CACHE_MB."""
+    """Cache data under key. Drops expired entries and any not stored as compressed JSON, then the oldest beyond
+    CACHE_MB."""
     blob = zlib.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
     fresh = _fresh(store)
     with store.db:
@@ -323,7 +328,7 @@ def _fold(s: str) -> str:
 
 
 def _native():
-    """The optional Rust extension (pip install "confpapers[fast]"), unless CONFPAPERS_PURE is set."""
+    """The optional Rust extension (pip install confpapers-core), unless CONFPAPERS_PURE is set."""
     if os.environ.get("CONFPAPERS_PURE"):
         return None
     try:

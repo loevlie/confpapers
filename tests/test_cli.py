@@ -297,7 +297,7 @@ def test_errors(store, capsys, tmp_path, monkeypatch):
     assert "must be 0 or more" in fails(capsys, "similar", "x", "-n", "-1")
     assert "check the query syntax" not in fails(capsys, "trend")  # no topic
     monkeypatch.setattr(cli, "Store", lambda: Store(tmp_path / "empty.db"))
-    assert "Nothing downloaded yet" in fails(capsys, "search", "diffusion")
+    assert "error: nothing downloaded yet" in fails(capsys, "search", "diffusion")
 
 
 def test_failed_download_still_searches_the_rest(store, capsys):
