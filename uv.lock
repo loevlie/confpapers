@@ -6,10 +6,10 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version == '3.11.*' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.11.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version < '3.11'",
 ]
@@ -205,6 +205,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+fast = [
+    { name = "confpapers-core" },
+]
 pandas = [
     { name = "pandas", version = "2.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pandas", version = "3.1.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -217,14 +220,29 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "confpapers-core", marker = "extra == 'fast'", specifier = ">=0.1" },
     { name = "lxml", specifier = ">=5" },
     { name = "pandas", marker = "extra == 'pandas'" },
     { name = "requests", specifier = ">=2.31" },
 ]
-provides-extras = ["pandas"]
+provides-extras = ["fast", "pandas"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest" }]
+
+[[package]]
+name = "confpapers-core"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/78/6a/c3e2212d160b86ff7e7ec582577ec340571783978d6ccb85e240c68dccec/confpapers_core-0.1.0.tar.gz", hash = "sha256:c1468d648ef96ca02f722869b5bd4b6e98a160e781a6dd009ad0f3c5e00bc04e", size = 11304, upload-time = "2026-12-24T15:08:34.887Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/25/f159fad25e74a5e5978ef036259940b44519deed0b600893da7929732dc8/confpapers_core-0.1.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:1d02ebac299662954a6f8d14cb328d7a6c16c07ccdb46ebcb8103e34a91b3057", size = 291607, upload-time = "2026-12-24T15:08:27.394Z" },
+    { url = "https://files.pythonhosted.org/packages/20/a6/b889d3e257cfd8666a24dc46322e82f3856c570420d218c101cc6bd7c91f/confpapers_core-0.1.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:2def63917a9ed4f5ce186da264276e60b44b857a4a1f55abf428b9ea9c392ee8", size = 281585, upload-time = "2026-12-24T15:08:28.768Z" },
+    { url = "https://files.pythonhosted.org/packages/62/15/71538458d348f0985d7119cfbb919657d2238a4e5bba564db3f58d0a8455/confpapers_core-0.1.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:dca387f64f3558055cbf8635d055b7588263399b34762afd97c199bb0aaeaf17", size = 310156, upload-time = "2026-12-24T15:08:30.069Z" },
+    { url = "https://files.pythonhosted.org/packages/96/ce/736b026b87ef04241104d5415110cb00f5922892819dd35bbad996d61438/confpapers_core-0.1.0-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ebe256253a64a7dd13201072f557f934a178743171ff264b4e648e727d6b9cd7", size = 315468, upload-time = "2026-12-24T15:08:31.107Z" },
+    { url = "https://files.pythonhosted.org/packages/88/47/1229b6e68733e8f24d4c9f7cad1387513c99f11d61f0fa7b90fa07460174/confpapers_core-0.1.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:52f75a04a66051ae057bdeb6bb505e686b42c55568055ebb77a5808a7c3d8821", size = 526360, upload-time = "2026-12-24T15:08:32.436Z" },
+    { url = "https://files.pythonhosted.org/packages/82/0d/a85a0fff563d2da2efcec13b5bc7f4ac0238c1a5ab2ac818b6ea7d78d6d9/confpapers_core-0.1.0-cp310-abi3-win_amd64.whl", hash = "sha256:f5a17280231bf6dff27143f4e4be2bf0d0621feafbbbdd3b6c555a854b0f6603", size = 197261, upload-time = "2026-12-24T15:08:33.828Z" },
+]
 
 [[package]]
 name = "exceptiongroup"
@@ -716,10 +734,10 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version == '3.11.*' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.11.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 dependencies = [
@@ -850,10 +868,10 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version == '3.11.*' and sys_platform == 'win32'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'win32'",
+    "python_full_version == '3.11.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.11.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 dependencies = [

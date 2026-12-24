@@ -13,8 +13,9 @@ run offline in milliseconds. It works from the command line, a local web page an
 ## Install
 
 ```sh
-uv tool install confpapers      # or: pipx install confpapers
-pip install confpapers          # for the Python API in a project
+uv tool install confpapers            # or: pipx install confpapers
+uv tool install "confpapers[fast]"    # with the optional Rust extension for citation matching
+pip install confpapers                # for the Python API in a project
 ```
 
 Requires Python 3.10 or newer; the only dependencies are `requests` and `lxml`. From a checkout:
@@ -159,7 +160,7 @@ confpapers search "state space" -v icml -y 2024 --citations       # add citation
 - `-y 2024` also limits the download to citing works from 2023–2024, since a preprint can appear a year early.
 - Lists are cached for 7 days, so trying other filters on the same paper is free. `--refresh` fetches again.
 - `--citations` on `search` and `similar` adds citation counts at no credit cost.
-- The optional `confpapers-core` package (`pip install confpapers-core`) matches citing papers to stored ones in
+- The optional `confpapers-core` package (`pip install "confpapers[fast]"`) matches citing papers to stored ones in
   Rust, 10–20x faster, with identical results. confpapers uses it when installed; `CONFPAPERS_PURE=1` turns it off.
 
 ## Similar papers and trends

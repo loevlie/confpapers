@@ -30,6 +30,7 @@ Repository = "https://github.com/loevlie/confpapers"
 Issues = "https://github.com/loevlie/confpapers/issues"
 
 [project.optional-dependencies]
+fast = ["confpapers-core>=0.1"]
 pandas = ["pandas"]
 
 [project.scripts]

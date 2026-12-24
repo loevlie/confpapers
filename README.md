@@ -19,8 +19,6 @@ how topics grow, and gives coding agents a research wiki that cites only real pa
 uv tool install confpapers        # or: pipx install confpapers
 ```
 
-Not on PyPI yet? `uv tool install git+https://github.com/loevlie/confpapers`
-
 Then choose the conferences and years to keep. `setup` downloads them with a progress bar per conference:
 
 ```sh

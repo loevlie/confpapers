@@ -328,7 +328,7 @@ def _fold(s: str) -> str:
 
 
 def _native():
-    """The optional Rust extension (pip install confpapers-core), unless CONFPAPERS_PURE is set."""
+    """The optional Rust extension (pip install "confpapers[fast]"), unless CONFPAPERS_PURE is set."""
     if os.environ.get("CONFPAPERS_PURE"):
         return None
     try:
