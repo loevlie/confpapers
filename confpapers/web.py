@@ -12,8 +12,9 @@ One page (inline HTML, CSS and JS, no external requests) on top of a small JSON 
   GET  /api/zotero    the Zotero picker: each library's collections, and whether the library can be read
   POST /api/zotero    {"ids": [...]} or {"search": "<the /api/search query string>"}, "collection", "skip",
                       "confirm" -> add those papers to Zotero (zotero.save)
-  POST /api/wiki      the same papers, and "wiki": the name of a folder given when the server started
-                      (make_server's wikis) -> add notes for them to that wiki (wiki.build)
+  POST /api/wiki      the same papers, and "wiki": the label of a folder given when the server started
+                      (make_server's wikis) -> add notes for them to that wiki (wiki.build); "obsidian" is a link
+                      that opens it, when the folder is in a vault Obsidian knows
 
 Only the abstract fetch writes to the store. SQLite connections can't be shared between the server's
 threads, so each request opens its own. Zotero and wikis are reached only from this computer's own pages:
@@ -43,8 +44,8 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from pathlib import Path, PurePath
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import export, zotero
 from .display import paper_links, safe_url
@@ -65,8 +66,9 @@ _POSTS = {"/api/abstracts": ("fetching abstracts", 65536),  # path: (what it doe
 _ACTIONS = ("/api/zotero", "/api/wiki")  # what only this computer's own pages may do (Server.actions)
 ACTIONS_OFF = ("adding to Zotero or a wiki is off while the page is open to your network (--host): anyone there "
                "could use it")
-SKIP_OFF = ("To leave out papers your library already has, turn on Zotero's local API: Settings → Advanced → "
-            "\"Allow other applications on this computer to communicate with Zotero\".")
+ZOTERO_DOWN = "Zotero isn't running. Start the Zotero app first."  # the page's short zotero.NOT_RUNNING
+SKIP_OFF = "To skip papers you already have: Zotero Settings → Advanced → \"Allow other applications…\""
+
 
 
 # ---------------------------------------------------------------- API
@@ -409,7 +411,7 @@ def zotero_targets() -> dict:
             libraries[-1][1].append(["/".join(stack), below or "Top level", name])
     local = zotero._call(s, "GET", "/api/", headers={"Zotero-API-Version": "3"})
     skip = "" if local.ok else SKIP_OFF if local.status_code == 403 else \
-        "Leaving out papers your library already has needs Zotero 7 or later."
+        "Skipping papers you already have needs Zotero 7."
     return {"default": str(sel.get("name") or sel.get("libraryName") or ""), "libraries": libraries, "skip": skip}
 
 
@@ -436,12 +438,21 @@ def api_wiki(store: Store, body, wikis: dict[str, Path]) -> dict:
         raise ValueError("no such wiki: the page adds only to the folders given with confpapers serve --wiki DIR")
     papers, query = _chosen(store, body, MAX_WIKI, f"to {name}")
     from . import wiki
+    root = wikis[name]
     try:
-        report = wiki.build(store, wikis[name], papers, query=query)
+        report = wiki.build(store, root, papers, query=query)
     except OSError as e:
-        raise ValueError(f"can't write to {wikis[name]}: {e.strerror or e}") from None
+        raise ValueError(f"can't write to {root}: {e.strerror or e}") from None
+    in_vault = any(v == root or v in root.parents for v in (Path(v).resolve() for v in wiki.vaults()))
     return {"wiki": name, "added": len(report.added), "already": len(papers) - len(report.added) - len(report.skipped),
-            "papers": report.papers, "seconds": round(report.seconds, 1)}
+            "papers": report.papers, "seconds": round(report.seconds, 1),
+            "obsidian": "obsidian://open?path=" + quote(str(root / "index.md"), safe="/") if in_vault else ""}
+
+
+def wiki_label(path: PurePath) -> str:
+    """How the page names a wiki: its folder's last two path parts ("Research/confpapers"), or the whole path for
+    a drive or share root ("D:\\", "\\\\server\\share\\", "/")."""
+    return "/".join(p for p in path.parts[-2:] if p != path.anchor) or str(path)
 
 
 def wiki_labels(folders) -> dict[str, Path]:
@@ -454,7 +465,7 @@ def wiki_labels(folders) -> dict[str, Path]:
             continue
         if path.exists() and not path.is_dir():
             raise NotADirectoryError(errno.ENOTDIR, f"{path} is a file, not a folder for a wiki")
-        label = "/".join(p for p in path.parts[-2:] if p != path.anchor) or str(path)
+        label = wiki_label(path)
         name, n = label, 1
         while name in out:
             n += 1
@@ -559,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._error(400, str(e))
             except zotero.ZoteroError as e:  # Zotero isn't running, its local API is off, ...: what to do
-                return self._error(502, str(e))
+                return self._error(502, ZOTERO_DOWN if str(e) == zotero.NOT_RUNNING else str(e))
             except sqlite3.OperationalError as e:
                 traceback.print_exc()
                 return self._error(400 if "fts5" in str(e) else 500, f"database error: {e}")
@@ -780,24 +791,61 @@ main { grid-area: main; min-width: 0; padding: 0 24px 40px; max-width: 960px; }
 #exports a:hover, .links a:hover { text-decoration: underline; }
 #fetch { margin: 0; padding: 2px 10px; color: var(--fg); }
 #fetch:disabled { opacity: .6; cursor: progress; }
-#adds .link { margin-left: 6px; }
-#adds .link:hover, #act .link:hover { text-decoration: underline; }
-#adds .link[aria-expanded=true] { text-decoration: underline; text-underline-offset: 3px; }
 .pick { margin: 0; accent-color: var(--accent); cursor: pointer; }
-#act { margin: 12px 0 0; padding: 10px 14px 12px; border: 1px solid var(--line); border-radius: 8px;
-  background: var(--soft); font-size: 13px; }
-#act .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-#act > * + * { margin-top: 8px; }
-#act .tools { margin-left: auto; display: flex; gap: 14px; color: var(--muted); }
-#act select { font: inherit; max-width: 100%; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--bg); color: var(--fg); }
-#act label { display: flex; gap: 6px; align-items: center; width: fit-content; }
-#go { margin: 0; padding: 3px 12px; background: var(--accent); border-color: var(--accent); color: var(--bg); }
-#go:disabled { opacity: .5; cursor: default; }
-#actmsg:empty, #acthint:empty { display: none; }
-#actmsg ul { margin: 4px 0 0; padding-left: 18px; }
-#acthint { margin-bottom: 0; color: var(--muted); }
-#act code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.drop { position: relative; }
+.drop > .link:hover, #selbar .link:hover, #toast a:hover { text-decoration: underline; }
+.drop > .link[aria-expanded=true] { text-decoration: underline; text-underline-offset: 3px; }
+#addall > .link { color: var(--muted); }
+#addall > .link:hover, #addall > .link[aria-expanded=true] { color: var(--accent); }
+#selbar { position: sticky; bottom: 16px; z-index: 3; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: center; gap: 4px 0; width: fit-content; max-width: 100%; margin: 16px auto 0; padding: 8px 16px;
+  font-size: 13px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / .14); }
+#selbar > * + *::before { content: "·"; margin: 0 9px; color: var(--muted); }
+#selcount { font-weight: 600; }
+#selbar .link:disabled { color: var(--muted); cursor: progress; }
+#pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 4; width: 360px; max-width: calc(100vw - 20px);
+  padding: 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / .16); font-size: 13px; text-align: left; font-weight: 400; }
+#selbar #pop { top: auto; bottom: calc(100% + 10px); }  /* the bar is at the bottom: it opens upwards */
+#pophead { padding: 4px 8px 6px; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+#popfilter { width: 100%; font: inherit; padding: 6px 9px; margin-bottom: 4px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--soft); color: inherit; }
+#popmsg { margin: 2px 4px 6px; padding: 8px 10px; border-radius: 6px; background: var(--soft); }
+#popmsg.bad { color: var(--bad); }
+#popmsg:empty { display: none; }
+#popmsg .row { display: flex; gap: 8px; margin-top: 8px; }
+#popmsg button.plain { margin: 0; color: var(--fg); }
+#popmsg button.go { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+#poplist { list-style: none; margin: 0; padding: 0; max-height: min(340px, 50vh); overflow: auto; outline: none; }
+#poplist .group { padding: 8px 8px 2px; font-size: 11px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--muted); }
+#poplist .note { padding: 6px 8px; color: var(--muted); }
+.opt { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+.opt.on { background: var(--sel); box-shadow: inset 2px 0 var(--accent); }
+.opt .where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.opt .tag { font-size: 11px; color: var(--muted); }
+#pop.busy .opt { cursor: progress; }
+#pop.busy .opt:not(.adding) { opacity: .45; }
+.spin { display: inline-block; width: 11px; height: 11px; border: 2px solid currentColor; border-radius: 50%;
+  border-right-color: transparent; animation: spin .7s linear infinite; vertical-align: -1px; margin-right: 5px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } #toast { transition: none; } }
+#popfoot { padding: 6px 8px 2px; margin-top: 4px; border-top: 1px solid var(--line); font-size: 12px;
+  color: var(--muted); }
+#popfoot:empty { display: none; }
+#popfoot label { display: flex; gap: 6px; align-items: center; color: var(--fg); cursor: pointer; }
+#popfoot code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+#toast { position: fixed; bottom: 24px; z-index: 5; left: calc(320px + min(960px, 100vw - 320px) / 2);  /* mid-main */
+  max-width: calc(100vw - 32px); padding: 10px 16px; border-radius: 8px; background: var(--fg); color: var(--bg);
+  font-size: 14px; box-shadow: 0 6px 20px rgb(0 0 0 / .2); opacity: 0; visibility: hidden;
+  transform: translate(-50%, 10px); transition: opacity .2s, transform .2s, visibility .2s; }
+#toast.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+body:has(#selbar:not([hidden])) #toast { bottom: 76px; }  /* above the bar, when papers are picked again */
+#toast a { color: inherit; font-weight: 600; margin-left: 14px; text-decoration: underline;
+  text-underline-offset: 3px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 #note { font-size: 13px; color: var(--muted); margin: 10px 0 0; }
 #seed { font-size: 14px; margin: 12px 0 0; padding: 8px 12px; background: var(--sel); border-radius: 6px; }
 #sort { font: inherit; font-size: 13px; padding: 2px 6px; border: 1px solid var(--line);
@@ -833,6 +881,9 @@ pre.bib { font-size: 12px; background: var(--soft); border: 1px solid var(--line
   .keys, #grid, #gridhead { display: none; }
   aside { position: static; max-height: none; border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 14px; }
   main { padding: 0 10px 40px; }
+  #toast { left: 50%; }
+  #selbar { width: 100%; justify-content: space-around; gap: 4px 14px; }
+  #selbar > * + *::before { content: none; }
 }
 """
 
@@ -934,6 +985,7 @@ async function run(history_ = "replace", place = null, fromTyping = false) {
   list.replaceChildren(...papers.map(card));
   if (!papers.length) list.append(emptyMessage());
   counts = r.counts; drawGrid(); drawStatus(); drawNote(r.missing); drawFetch(); drawSeed(r.seed); drawExports();
+  if (pop.what === "all") closePop();  // it was for the matches of the search before
   drawAdds();
   window.scrollTo(0, place ? place.y || 0 : 0);
   if (place && place.sel >= 0) select(place.sel, false, true);
@@ -1188,141 +1240,261 @@ async function fetchAbstracts() {
 }
 
 // ---- adding papers to Zotero or a wiki: the papers ticked (kept across searches), or every match of the search
+// A destination d: {to: "zotero" or "wiki", value: what the server is sent, name: what the page calls it, ...}.
+// The popover lists them; clicking one adds at once. The browser sends a wiki's label, never its folder.
 
-const picked = new Set(), dests = {};  // ids of the ticked papers; the destination last chosen in each panel
-let panel = "", want = "", armed = "", busy = false, zot = null, zseq = 0;  // zot: what /api/zotero said
+const picked = new Set(), popEl = $("pop"), LAST = "confpapers.last";
+const pop = {to: "", what: "", anchor: null, all: [], rows: [], on: -1, loading: false, confirm: ""};
+let busy = null, zot = null, zseq = 0, toastTimer = 0;  // busy: where papers are being added; zot: /api/zotero's answer
+
+function remembered() { try { return JSON.parse(localStorage.getItem(LAST)) || {}; } catch { return {}; } }
+function remember(change) { try { localStorage.setItem(LAST, JSON.stringify({...remembered(), ...change})); } catch {} }
 
 function pick(li, on) {
   if (on) picked.add(li.dataset.id); else picked.delete(li.dataset.id);
   const box = li.querySelector(".pick");
   if (box) box.checked = on;
 }
+function unpick(ids) {
+  for (const id of ids) picked.delete(id);
+  for (const box of list.querySelectorAll(".pick")) box.checked = picked.has(box.closest(".paper").dataset.id);
+}
 
-const chosen = () => $("which").value === "picked" ? picked.size : ready ? total : 0;
-const cap = () => panel === "zotero" ? meta.max_zotero : meta.max_wiki;
-const stake = () => `${$("which").value} ${chosen()} ${lastQs}`;  // what a confirmation to add many papers was for
+const count = what => what === "picked" ? picked.size : ready ? total : 0;
+const cap = d => d.to === "zotero" ? meta.max_zotero : meta.max_wiki;
+const oneWiki = () => meta.wikis.length === 1 ? {to: "wiki", value: meta.wikis[0][0], name: meta.wikis[0][0]} : null;
+const stake = () => `${pop.what} ${count(pop.what)} ${lastQs}`;  // what a confirmation to add many papers was for
+function act(text, cls, fn) { const b = button(cls, text); b.addEventListener("click", fn); return b; }
+function row(...buttons) { const r = el("span", "row"); r.append(...buttons); return r; }
+const retry = fn => row(act("Try again", "plain", fn));
 
 function drawAdds() {
-  $("adds").hidden = !meta.actions;
-  $("towiki").hidden = !meta.wikis.length;
-  $("addlabel").textContent = picked.size ? `Add ${num(picked.size)} picked to:` : "Add to:";
-  for (const b of $("adds").querySelectorAll("button")) b.setAttribute("aria-expanded", b.dataset.to === panel);
-  if (!panel) return;
-  const which = $("which"), all = !ready ? "all matches" : total === 1 ? "the 1 match" : `all ${num(total)} matches`;
-  which.replaceChildren(...(picked.size ? [new Option(`the ${plural(picked.size, "picked paper")}`, "picked")] : []),
-                        new Option(all, "all"));
-  which.value = picked.size && want !== "all" ? "picked" : "all";
-  const shown = list.querySelectorAll(".paper").length, tools = $("act").querySelector(".tools");
-  tools.children[0].textContent = `Pick the ${num(shown)} shown`;
-  tools.children[0].hidden = !shown;
-  tools.children[1].hidden = !picked.size;
-  if (armed && armed !== stake()) { armed = ""; say(""); }  // the papers have changed since
-  drawGo();
+  const n = picked.size, cards = [...list.querySelectorAll(".paper")], one = oneWiki(), w = $("towiki");
+  if (pop.to && pop.what === "picked" && !n && !busy && !$("popmsg").childNodes.length) closePop();
+  $("selbar").hidden = !meta.actions || (!n && !(pop.to && pop.what === "picked"));  // (a popover may say what failed)
+  $("selcount").textContent = `${num(n)} picked`;
+  $("tozot").replaceChildren(busy && !pop.to && busy.to === "zotero" ? adding() : "Add to Zotero ▴");
+  w.parentNode.hidden = !meta.wikis.length;
+  w.replaceChildren(busy && !pop.to && busy.to === "wiki" ? adding()
+                    : one ? `Add to wiki: ${one.name}` : "Add to wiki ▴");
+  w.title = one ? meta.wikis[0][1] : "";
+  if (one) w.removeAttribute("aria-haspopup"); else w.setAttribute("aria-haspopup", "listbox");
+  for (const b of [$("tozot"), w]) b.disabled = !!busy && !pop.to;
+  $("pickall").textContent = `Pick all ${num(cards.length)} shown`;
+  $("pickall").hidden = cards.every(li => picked.has(li.dataset.id));
+  $("addall").hidden = !meta.actions || !!n || !ready || !total;
+  $("addall").firstChild.textContent = total === 1 ? "Add it to… ▾" : `Add all ${num(total)} to… ▾`;
+  if (!pop.to) return;
+  const all = count("all");
+  $("pophead").textContent = pop.what === "picked" ? `Add ${plural(n, "picked paper")} to ${pop.to === "wiki" ? "a wiki"
+    : "Zotero"}` : all === 1 ? "Add the one match to…" : `Add all ${num(all)} matches to…`;
+  if (pop.confirm && pop.confirm !== stake()) say("");  // the papers have changed since
 }
 
-function drawGo() {
-  const go = $("go"), n = chosen();
-  go.disabled = busy || !n || (panel === "zotero" && !zot);
-  go.textContent = busy ? "Adding…" : armed ? `Yes, add all ${num(n)}` : `Add ${plural(n, "paper")}`;
-}
+function adding() { const s = el("span"); s.append(el("span", "spin"), "Adding…"); return s; }
 
-function say(text, bad = false, retry = false) {
-  const m = $("actmsg");
+function say(nodes, bad = false) {
+  const m = $("popmsg");
   m.className = bad ? "bad" : "";
-  m.replaceChildren(text);
-  if (retry) m.append(" ", button("link", "Try again", "retry"));
+  m.replaceChildren(...[].concat(nodes));
+  pop.confirm = "";
 }
 
-function openPanel(to) {
-  if (busy) return;  // an add can't be stopped: its panel stays to say how it went
-  if (panel === to) return closePanel();
-  panel = to; want = ""; armed = "";
-  $("act").hidden = false;
-  $("acttitle").textContent = to === "zotero" ? "Add to Zotero" : "Add to a wiki";
-  say("");
-  $("acthint").replaceChildren(...(to === "zotero" && !meta.wikis.length ? ["To add papers to a research wiki of "
-    + "notes too, start the page with ", el("code", "", "confpapers serve --wiki DIR"), "."] : []));
-  if (to === "zotero") loadZotero();
-  else {
-    const dest = $("dest");
-    dest.replaceChildren(...meta.wikis.map(([name, path]) => {
-      const o = new Option(name, name); o.title = path; return o;  // the label goes back, never the folder
-    }));
-    dest.disabled = false;
-    if (meta.wikis.some(w => w[0] === dests.wiki)) dest.value = dests.wiki;
-    dest.title = dest.selectedOptions[0] ? dest.selectedOptions[0].title : "";
-    $("skiprow").hidden = true;
-  }
-  drawAdds();
-}
-
-function closePanel() {
+// to: "zotero", "wiki" or "any"; what: "picked" or "all" (every match); anchor: the button it opens under.
+function openPop(to, what, anchor) {
   if (busy) return;
-  panel = ""; zseq++;
-  $("act").hidden = true;
-  drawAdds();
+  if (pop.to && pop.anchor === anchor) return closePop();
+  if (pop.to) closePop();
+  Object.assign(pop, {to, what, anchor, all: [], confirm: ""});
+  anchor.parentNode.append(popEl);  // under its button, over the results
+  popEl.hidden = false;
+  anchor.setAttribute("aria-expanded", "true");
+  $("popfilter").value = "";
+  say(""); drawAdds();
+  const at = anchor.getBoundingClientRect().left, from = anchor.parentNode.getBoundingClientRect().left;
+  const left = Math.max(8, Math.min(at, innerWidth - popEl.offsetWidth - 8));  // under the button, on the screen
+  popEl.style.left = `${left - from}px`;  // (the CSP allows CSSOM)
+  if (to === "wiki") { pop.loading = false; zot = null; listed(); } else loadZotero();
 }
 
-// Zotero's collections are read each time the panel opens, so new ones show up.
+function closePop(refocus = false) {
+  if (busy || !pop.to) return;
+  popEl.hidden = true; zseq++;
+  pop.anchor.setAttribute("aria-expanded", "false");
+  if (refocus) pop.anchor.focus();
+  pop.to = "";
+}
+
+// Zotero's collections are read each time the popover opens, so new ones show up. The last place added to is listed
+// at once, so "Again" is one click even before Zotero answers.
 async function loadZotero() {
-  const dest = $("dest"), skip = $("skip"), my = ++zseq;
-  zot = null;
-  $("skiprow").hidden = true;  // until Zotero says whether the library can be read
-  dest.replaceChildren(new Option("Reading your Zotero collections…", ""));
-  dest.disabled = skip.disabled = true;
-  dest.title = "";
-  say(""); drawGo();
+  const my = ++zseq;
+  zot = null; pop.loading = true; listed();
   const r = await get("/api/zotero");
   if (my !== zseq) return;
+  pop.loading = false;
   if (!r || r.error) {
-    dest.replaceChildren(new Option("Zotero can't be reached", ""));
-    return say(r ? r.error : "Stopped", true, true);
+    listed();
+    return say([r ? r.error : "Stopped", retry(loadZotero)], true);
   }
-  zot = r;
-  const option = ([value, label, name]) => { const o = new Option(label, value); o.dataset.name = name; return o; };
-  dest.replaceChildren(...(r.default != null ? [option(["", `Selected in Zotero: ${r.default}`, r.default])] : []),
-    ...r.libraries.map(([lib, cols]) => {
-      const g = el("optgroup"); g.label = lib; g.append(...cols.map(option)); return g;
-    }));
-  if ([...dest.options].some(o => o.value === dests.zotero)) dest.value = dests.zotero;
-  dest.disabled = false;
-  skip.disabled = !!r.skip; skip.checked = !r.skip;
-  $("skiprow").hidden = false;
-  if (r.skip) $("acthint").prepend(r.skip, " ");
-  drawGo();
+  zot = r; listed();
 }
 
-async function add() {
-  const to = panel, n = chosen();
-  if (n > cap() && armed !== stake()) {  // as the command line's --zotero needs --yes past 500
-    armed = stake(); drawGo();
-    return say(`That's ${plural(n, "paper")}, more than ${num(cap())} at once. Add them all?`);
+// Every destination the popover offers, in order: the last one used, Zotero's selected collection, the wikis, and
+// each Zotero library's collections.
+function destinations() {
+  const last = remembered(), out = [], wikis = [], cols = [];
+  if (pop.to !== "zotero") for (const [name, path] of meta.wikis)
+    wikis.push({to: "wiki", value: name, name, label: name, title: path, group: pop.to === "any" ? "Wiki" : ""});
+  if (zot && pop.to !== "wiki") {
+    const sel = zot.default;
+    if (sel != null) cols.push({to: "zotero", value: "", name: sel, label: `Selected in Zotero: ${sel}`});
+    for (const [lib, items] of zot.libraries) for (const [value, label, name] of items)
+      cols.push({to: "zotero", value, name, label, group: pop.to === "any" ? `Zotero · ${lib}` : lib});
   }
-  const opt = $("dest").selectedOptions[0];
-  const body = $("which").value === "picked" ? {ids: [...picked]} : {search: lastQs};
-  if (armed) body.confirm = true;
-  if (to === "zotero") Object.assign(body, {collection: opt.value, skip: !$("skip").disabled && $("skip").checked});
-  else body.wiki = opt.value;
-  busy = true; armed = ""; drawGo();
-  say(to === "zotero" ? `Adding ${plural(n, "paper")} to Zotero…` : `Writing notes for ${plural(n, "paper")}…`);
-  const r = await get(`/api/${to}`, {method: "POST", headers: {"Content-Type": "application/json"},
+  const kind = pop.to === "any" ? last.recent : pop.to, then = last[kind];
+  if (then && (kind === "wiki" ? pop.to !== "zotero" : pop.to !== "wiki")) {
+    const same = [...cols, ...wikis].find(d => d.to === kind && d.value === then.value);
+    if (same && same.value === "" && kind === "zotero") same.tag = "last used";  // listed second anyway
+    else if (same || (pop.loading && kind === "zotero")) out.push({to: kind, value: then.value, name: then.name,
+      label: `Again: ${then.name}`, tag: "last used", title: same && same.title});
+  }
+  return [...out, ...cols.filter(d => !d.group), ...wikis, ...cols.filter(d => d.group)];
+}
+
+function listed() {
+  pop.all = destinations();
+  const filter = $("popfilter");
+  filter.hidden = pop.all.length < 8;
+  filter.placeholder = pop.to === "wiki" ? "Filter wikis" : "Filter collections";
+  drawList();
+  (filter.hidden ? $("poplist") : filter).focus({preventScroll: true});
+  const foot = $("popfoot");
+  foot.replaceChildren();
+  if (zot && pop.to !== "wiki") {
+    if (zot.skip) foot.append(zot.skip);
+    else {
+      const box = el("input"); box.type = "checkbox"; box.id = "skip"; box.checked = remembered().skip !== false;
+      box.addEventListener("change", () => remember({skip: box.checked}));
+      const label = el("label"); label.append(box, " Leave out papers already in my library");
+      foot.append(label);
+    }
+  }
+}
+
+function drawList(keep = false) {
+  const f = $("popfilter").value.trim(), low = f.toLowerCase(), items = [];
+  pop.rows = pop.all.filter(d => !low || `${d.label} ${d.group || ""}`.toLowerCase().includes(low));
+  let group = "";
+  pop.rows.forEach((d, i) => {
+    if ((d.group || "") !== group && (group = d.group || "")) {
+      const g = el("li", "group", group); g.setAttribute("role", "presentation"); items.push(g);
+    }
+    const li = el("li", "opt" + (d === busy ? " adding" : "")); li.id = `opt${i}`; li.dataset.i = i;
+    li.setAttribute("role", "option");
+    li.append(el("span", "where", d.label));
+    if (d === busy) li.append(el("span", "tag"), adding()); else if (d.tag) li.append(el("span", "tag", d.tag));
+    if (d.title) li.title = d.title;
+    items.push(li);
+  });
+  if (pop.loading) items.push(el("li", "note", "Reading your Zotero collections…"));
+  else if (!pop.rows.length && (f || !$("popmsg").childNodes.length))
+    items.push(el("li", "note", f ? `Nothing matches “${f}”` : "Nowhere to add to"));
+  $("poplist").replaceChildren(...items);
+  activate(keep ? Math.min(pop.on, pop.rows.length - 1) : pop.rows.length ? 0 : -1);
+}
+
+function activate(i) {
+  pop.on = i;
+  for (const li of $("poplist").querySelectorAll(".opt")) {
+    const on = +li.dataset.i === i;
+    li.classList.toggle("on", on); li.setAttribute("aria-selected", on);
+    if (on) li.scrollIntoView({block: "nearest"});
+  }
+  for (const box of [$("popfilter"), $("poplist")]) {
+    if (i >= 0) box.setAttribute("aria-activedescendant", `opt${i}`); else box.removeAttribute("aria-activedescendant");
+  }
+}
+
+// Add the papers to d at once: from the popover (what: what it was opened for), or without one (a wiki of its own,
+// or z). Problems, and the question past the cap, are shown in the popover, opened if need be.
+async function add(d, what = pop.to ? pop.what : "picked", confirmed = false) {
+  const n = count(what), ids = what === "picked" ? [...picked] : null;
+  if (busy || !n) return;
+  const show = () => { if (!pop.to) openPop(d.to, what, d.to === "wiki" ? $("towiki") : $("tozot")); };
+  if (n > cap(d) && !confirmed) {
+    show();
+    say([`Add all ${num(n)} to ${d.name}?`, row(act("Add", "plain go", () => add(d, what, true)),
+                                                act("Cancel", "plain", () => say("")))]);
+    pop.confirm = stake();
+    return $("popmsg").querySelector(".go").focus({preventScroll: true});
+  }
+  const body = ids ? {ids} : {search: lastQs};
+  if (confirmed) body.confirm = true;
+  if (d.to === "wiki") body.wiki = d.value;
+  else Object.assign(body, {collection: d.value, skip: d.skip ?? (zot ? !zot.skip && !!$("skip") && $("skip").checked
+                                                                     : remembered().zotero?.skip === true)});
+  busy = d; say(""); popEl.classList.add("busy"); drawList(true); drawAdds();
+  const r = await get(`/api/${d.to}`, {method: "POST", headers: {"Content-Type": "application/json"},
                                      body: JSON.stringify(body)});
-  busy = false; drawGo();
-  if (!r || r.error) return say(r ? r.error : "Stopped", true);
-  if (to === "wiki") return say((r.added ? `Added ${plural(r.added, "note")} to ${r.wiki}` +
-    (r.already ? `, ${num(r.already)} already there` : "")
-    : `${r.already === 1 ? "The paper is" : `All ${num(r.already)} papers are`} already in ${r.wiki}`)
-    + ` · ${plural(r.papers, "paper")} in the wiki now.`);
-  say(r.added ? `Added ${plural(r.added, "paper")} to ${opt.dataset.name}.` : "Nothing added.");
-  const m = $("actmsg");
-  if (r.skipped) m.append(` Left out ${num(r.skipped)} already in your library.`);
-  if (r.failed.length) {
-    m.className = "bad";
-    const ul = el("ul");
-    for (const [title, why] of r.failed.slice(0, 10)) ul.append(el("li", "", `Not added: ${title} (${why})`));
-    if (r.failed.length > 10) ul.append(el("li", "", `and ${num(r.failed.length - 10)} more`));
-    m.append(ul);
+  busy = null; popEl.classList.remove("busy"); drawList(true);
+  if (!r || r.error) {
+    show(); drawAdds();
+    return say([r ? r.error : "Stopped", retry(() => add(d, what, confirmed))], true);
   }
+  remember({[d.to]: {value: d.value, name: d.name, skip: body.skip}, recent: d.to});
+  if (ids) unpick(ids);
+  const failed = r.failed || [];
+  if (!failed.length) closePop(true);
+  else {
+    show();
+    const ul = el("ul");
+    for (const [title, why] of failed.slice(0, 5)) ul.append(el("li", "", `${title} (${why})`));
+    if (failed.length > 5) ul.append(el("li", "", `and ${num(failed.length - 5)} more`));
+    say([`Not added: ${plural(failed.length, "paper")}`, ul], true);
+  }
+  drawAdds();
+  toast(...added(d, r));
+}
+
+// What the toast says: "Added 3 papers to Reading / 2024 · 1 already in your library", and the wiki's Obsidian link.
+function added(d, r) {
+  if (d.to === "wiki") {
+    const already = r.already ? ` · ${num(r.already)} already there` : "";
+    return [r.added ? `Added ${plural(r.added, "note")} to ${r.wiki}${already}`
+      : `${r.already === 1 ? "The paper is" : `All ${num(r.already)} are`} already in ${r.wiki}`, r.obsidian];
+  }
+  const had = r.skipped ? ` · ${num(r.skipped)} already in your library` : "";
+  if (r.added) return [`Added ${plural(r.added, "paper")} to ${d.name}${had}`];
+  return [!r.skipped ? "Nothing added" : r.skipped === 1 ? "It's already in your library"
+    : `All ${num(r.skipped)} are already in your library`];
+}
+
+function toast(text, link = "") {
+  const t = $("toast");
+  t.replaceChildren(text);
+  if (link && link.startsWith("obsidian://open?path=")) {  // the only kind of link the server sends
+    const a = el("a", "", "Open in Obsidian"); a.href = link; t.append(a);
+  }
+  t.classList.add("show");
+  $("live").textContent = "";
+  setTimeout(() => { $("live").textContent = text; }, 50);  // (a new text is announced even if it's the same)
+  hideToast(6000);
+}
+function hideToast(ms) {
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), ms);
+}
+
+// z: add the picked papers, or the selected one, where papers went to in Zotero last; the first time, ask where.
+function again(li) {
+  if (busy) return;
+  closePop();
+  if (!picked.size && li) { pick(li, true); drawAdds(); }
+  const last = remembered().zotero;
+  if (!picked.size) return;
+  if (!last) return openPop("zotero", "picked", $("tozot"));
+  add({to: "zotero", value: last.value, name: last.name, skip: last.skip === true}, "picked");
 }
 
 list.addEventListener("click", e => {
@@ -1371,21 +1543,39 @@ $("clear").addEventListener("click", () => { venues.clear(); y.value = a.value =
 $("fetch").addEventListener("click", fetchAbstracts);
 $("seed").addEventListener("click", e => { if (e.target.dataset.act === "unlike") { like = ""; run("push"); } });
 $("more").addEventListener("click", more);
-$("adds").addEventListener("click", e => { const b = e.target.closest("button"); if (b) openPanel(b.dataset.to); });
-$("act").addEventListener("click", e => {
-  const act = e.target.closest("[data-act]")?.dataset.act;
-  if (act === "close") closePanel();
-  else if (act === "pickall") { for (const li of list.querySelectorAll(".paper")) pick(li, true); drawAdds(); }
-  else if (act === "clear") { picked.clear(); for (const b of list.querySelectorAll(".pick")) b.checked = false; drawAdds(); }
-  else if (act === "retry") loadZotero();
+$("selbar").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b || b.disabled) return;
+  if (b.id === "tozot") openPop("zotero", "picked", b);
+  else if (b.id === "towiki") { if (oneWiki()) add(oneWiki(), "picked"); else openPop("wiki", "picked", b); }
+  else if (b.id === "pickall") { for (const li of list.querySelectorAll(".paper")) pick(li, true); drawAdds(); }
+  else if (b.id === "unpick") { unpick([...picked]); closePop(); drawAdds(); }
 });
-$("which").addEventListener("change", () => { want = $("which").value; drawAdds(); });
-$("dest").addEventListener("change", () => {
-  dests[panel] = $("dest").value;
-  $("dest").title = $("dest").selectedOptions[0].title;
-  drawAdds();
+$("addall").firstChild.addEventListener("click", e => openPop(meta.wikis.length ? "any" : "zotero", "all",
+                                                               e.currentTarget));
+$("popfilter").addEventListener("input", () => drawList());
+$("poplist").addEventListener("mousedown", e => e.preventDefault());  // the filter keeps the focus
+$("poplist").addEventListener("click", e => {
+  const li = e.target.closest(".opt");
+  if (li) add(pop.rows[+li.dataset.i]);
 });
-$("go").addEventListener("click", add);
+popEl.addEventListener("keydown", e => {
+  e.stopPropagation();  // the page's own keys (j, k, x, ...) don't apply in here
+  if (e.key === "Escape") { e.preventDefault(); return closePop(true); }
+  if (!e.target.matches("#popfilter, #poplist")) return;  // buttons and the checkbox do their own thing
+  const moves = {ArrowDown: pop.on + 1, ArrowUp: pop.on - 1, PageDown: pop.on + 8, PageUp: pop.on - 8};
+  if (e.key in moves && pop.rows.length) {
+    e.preventDefault();
+    activate(Math.max(0, Math.min(pop.rows.length - 1, moves[e.key])));
+  }
+  else if (e.key === "Enter") { e.preventDefault(); if (pop.on >= 0) add(pop.rows[pop.on]); }
+  else if (e.key.length === 1 && e.target.id === "poplist" && !$("popfilter").hidden) $("popfilter").focus();
+});
+document.addEventListener("pointerdown", e => {
+  if (pop.to && !popEl.contains(e.target) && !pop.anchor.contains(e.target)) closePop();
+});
+$("toast").addEventListener("mouseenter", () => clearTimeout(toastTimer));
+$("toast").addEventListener("mouseleave", () => hideToast(3000));
 window.addEventListener("popstate", e => { fill(new URLSearchParams(location.search)); run("none", e.state); });
 new IntersectionObserver(es => { if (es[0].isIntersecting && papers.length) more(); }, {rootMargin: "800px"}).observe($("sentinel"));
 
@@ -1402,6 +1592,7 @@ document.addEventListener("keydown", e => {
     p: () => p && open(p.pdf || p.url), u: () => p && open(p.url), b: () => li && copyBib(li),
     s: () => li && showSimilar(li),
     x: () => { if (li && meta.actions) { pick(li, !picked.has(li.dataset.id)); drawAdds(); } },
+    z: () => { if (meta.actions) again(li); },
     Escape: () => { if (li) li.classList.remove("sel"); sel = -1; },
   };
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
@@ -1457,8 +1648,8 @@ _HTML = """<!doctype html>
   <div id="grid"></div>
   <div class="keys"><kbd>/</kbd> search &nbsp;<kbd>j</kbd> <kbd>k</kbd> move &nbsp;<kbd>o</kbd> abstract<br>
     <kbd>p</kbd> PDF &nbsp;<kbd>u</kbd> paper page &nbsp;<kbd>b</kbd> copy BibTeX<br>
-    <kbd>s</kbd> similar papers &nbsp;<span id="pickkey" hidden><kbd>x</kbd> pick</span><br>
-    <kbd>esc</kbd> leave a box</div>
+    <kbd>s</kbd> similar papers &nbsp;<kbd>esc</kbd> leave a box<span id="pickkey" hidden><br>
+    <kbd>x</kbd> pick &nbsp;<kbd>z</kbd> add picks to Zotero again</span></div>
 </aside>
 </form>
 <main>
@@ -1466,27 +1657,34 @@ _HTML = """<!doctype html>
     <span id="status" role="status">Loading…</span>
     <select id="sort" aria-label="Sort"></select>
     <span id="exports"></span>
-    <span id="adds" hidden><span id="addlabel">Add to:</span><button type="button" class="link" data-to="zotero"
-      aria-controls="act">Zotero</button><button type="button" class="link" data-to="wiki" id="towiki"
-      aria-controls="act">Wiki</button></span>
+    <span class="drop" id="addall" hidden><button type="button" class="link" aria-haspopup="listbox"
+      aria-expanded="false"></button></span>
     <button type="button" id="fetch" class="plain" hidden></button>
   </div>
-  <section id="act" hidden aria-labelledby="acttitle">
-    <div class="row"><b id="acttitle"></b><span class="tools"><button type="button" class="link" data-act="pickall">
-      </button><button type="button" class="link" data-act="clear">Clear picks</button><button type="button"
-      class="link" data-act="close">Close</button></span></div>
-    <div class="row"><select id="which" aria-label="Papers to add"></select> to <select id="dest"
-      aria-label="Where to add them"></select><button type="button" id="go" class="plain"></button></div>
-    <div id="actmsg" role="status"></div>
-    <label id="skiprow"><input id="skip" type="checkbox"> Leave out papers already in my library</label>
-    <p id="acthint"></p>
-  </section>
+  <div id="pop" role="dialog" aria-label="Add papers" hidden>
+    <div id="pophead"></div>
+    <input id="popfilter" type="search" autocomplete="off" role="combobox" aria-controls="poplist"
+      aria-expanded="true" aria-autocomplete="list" aria-label="Filter">
+    <div id="popmsg" role="alert"></div>
+    <ul id="poplist" role="listbox" tabindex="-1" aria-label="Where to add them"></ul>
+    <div id="popfoot"></div>
+  </div>
   <p id="seed" hidden></p>
   <p id="note" hidden></p>
   <ol id="results"></ol>
   <button type="button" id="more" class="plain" hidden>Load more</button>
   <div id="sentinel"></div>
+  <div id="selbar" role="region" aria-label="Picked papers" hidden>
+    <span id="selcount"></span>
+    <span class="drop"><button type="button" class="link" id="tozot" aria-haspopup="listbox" aria-expanded="false"
+      title="Add the picked papers to a Zotero collection (z: to the last one)">Add to Zotero ▴</button></span>
+    <span class="drop"><button type="button" class="link" id="towiki" aria-expanded="false"></button></span>
+    <button type="button" class="link" id="pickall"></button>
+    <button type="button" class="link" id="unpick">Clear</button>
+  </div>
 </main>
+<div id="toast"></div>
+<div id="live" class="sr" role="status" aria-live="polite"></div>
 <script>{js}</script>
 </body>
 </html>

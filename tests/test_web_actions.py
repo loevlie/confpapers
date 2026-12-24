@@ -7,7 +7,8 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode
+from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import quote, unquote, urlencode
 
 import pytest
 
@@ -25,6 +26,14 @@ store, fake, only_the_fake = test_web.store, test_zotero.fake, test_zotero.only_
 
 ZOT = {"ids": ["iclr24-diff"]}
 WIKI = {"wiki": "w/notes", "ids": ["iclr24-diff"]}
+
+
+@pytest.fixture(autouse=True)
+def no_obsidian(tmp_path, monkeypatch):
+    """The list of Obsidian vaults the tests see: none, unless a test writes one (never the user's own)."""
+    config = tmp_path / "obsidian.json"
+    monkeypatch.setenv("CONFPAPERS_OBSIDIAN_CONFIG", str(config))
+    return config
 
 
 @pytest.fixture
@@ -82,9 +91,11 @@ def test_meta_says_what_the_page_can_add_to(start, tmp_path):
 def test_page_has_the_actions(start):
     _, base = start()
     html = request(base, "/")[2].decode()
-    for part in ('id="adds"', 'id="act"', 'id="which"', 'id="dest"', 'id="skip"', 'id="go"'):
+    for part in ('id="selbar"', 'id="addall"', 'id="tozot"', 'id="towiki"', 'id="pop"', 'id="popfilter"',
+                 'role="listbox"', 'id="toast"', 'aria-live="polite"'):
         assert part in html
-    assert "`/api/${to}`" in web._JS and '"Content-Type": "application/json"' in web._JS
+    assert "`/api/${d.to}`" in web._JS and '"Content-Type": "application/json"' in web._JS
+    assert 'link.startsWith("obsidian://open?path=")' in web._JS  # the only kind of link a toast shows
 
 
 def test_wiki_labels(tmp_path, store):
@@ -93,11 +104,27 @@ def test_wiki_labels(tmp_path, store):
     got = web.wiki_labels([a, vault, b, str(a), tmp_path / "x" / "Research" / "other" / ".." / "confpapers"])
     assert got == {"Research/confpapers": a.resolve(), "Vault/confpapers": vault.resolve(),
                    "Research/confpapers (2)": b.resolve()}
-    assert web.wiki_labels(["/"]) == {"/": web.Path("/")}
-    (tmp_path / "file").write_text("x")
+    root = web.Path("/").resolve()  # "/", or "D:\\" on Windows
+    assert web.wiki_labels(["/"]) == {str(root): root}
+    (tmp_path / "file").write_text("x", encoding="utf-8")
     with pytest.raises(NotADirectoryError, match="is a file, not a folder for a wiki"):  # an OSError: the CLI says it
         web.make_server("127.0.0.1", 0, store, wikis=[tmp_path / "file"])
 
+
+
+@pytest.mark.parametrize("path, label", [
+    (PurePosixPath("/home/me/Research/confpapers"), "Research/confpapers"),
+    (PurePosixPath("/notes"), "notes"),
+    (PurePosixPath("/"), "/"),
+    (PureWindowsPath(r"C:\Users\me\Research\confpapers"), "Research/confpapers"),
+    (PureWindowsPath("D:/notes"), "notes"),
+    (PureWindowsPath("D:/"), "D:\\"),
+    (PureWindowsPath(r"\\server\share\lab\wiki"), "lab/wiki"),
+    (PureWindowsPath(r"\\server\share\wiki"), "wiki"),
+    (PureWindowsPath(r"\\server\share"), "\\\\server\\share\\"),
+])
+def test_a_wikis_label_is_its_last_two_folders_or_its_root(path, label):
+    assert web.wiki_label(path) == label
 
 # ---------------------------------------------------------------- the Zotero picker
 
@@ -135,7 +162,7 @@ def test_zotero_picker_states(start, fake, monkeypatch):
     assert status == 502 and "something other than Zotero" in r["error"]
     monkeypatch.setattr(Z, "LOCAL", f"http://127.0.0.1:{dead_port()}")
     status, r = get(base, "/api/zotero")
-    assert status == 502 and r["error"].startswith("Zotero isn't running: start the Zotero app")
+    assert status == 502 and r["error"] == web.ZOTERO_DOWN  # short, for the popover
 
 
 def test_zotero_picker_and_saving_with_an_api_key(start, fake, monkeypatch):
@@ -241,26 +268,46 @@ def test_add_to_a_wiki(start, tmp_path):
     _, base = start(wikis=[other, folder])
     status, r = post(base, "/api/wiki", {"wiki": "Research/confpapers", "ids": ["iclr24-diff", "nips23-cot"]})
     assert status == 200, r
-    assert (r["wiki"], r["added"], r["already"], r["papers"]) == ("Research/confpapers", 2, 0, 2)
+    assert (r["wiki"], r["added"], r["already"], r["papers"], r["obsidian"]) == ("Research/confpapers", 2, 0, 2, "")
     notes = list((folder / "papers").glob("*.md"))
-    assert {wiki.frontmatter(n.read_text())["id"] for n in notes} == {"iclr24-diff", "nips23-cot"}
+    assert {wiki.frontmatter(n.read_text(encoding="utf-8"))["id"] for n in notes} == {"iclr24-diff", "nips23-cot"}
     assert (folder / "refs.bib").is_file() and (folder / "index.md").is_file()
     assert not other.exists()  # only the wiki chosen
     search = urlencode({"q": "diffusion", "v": "ICLR,NeurIPS", "y": "2023-2024"})
     status, r = post(base, "/api/wiki", {"wiki": "Research/confpapers", "search": search})
     assert status == 200 and (r["added"], r["already"], r["papers"]) == (1, 1, 3)
-    log = (folder / "log.md").read_text()
+    log = (folder / "log.md").read_text(encoding="utf-8")
     assert "ingest | 2 papers\n" in log and "ingest | diffusion -v ICLR NeurIPS -y 2023-2024\n" in log
+
+
+
+def test_a_wiki_in_an_obsidian_vault_gets_a_link_to_open_it(start, tmp_path, no_obsidian):
+    vault, outside = tmp_path / "My Vault", tmp_path / "elsewhere" / "notes"
+    inside = vault / "Research" / "confpapers"
+    vault.mkdir()
+    no_obsidian.write_text(json.dumps({"vaults": {"v1": {"path": str(vault), "ts": 1}}}), encoding="utf-8")
+    _, base = start(wikis=[inside, outside, vault])
+    status, r = post(base, "/api/wiki", {"wiki": "Research/confpapers", "ids": ["iclr24-diff"]})
+    assert status == 200 and (r["wiki"], r["added"], r["already"]) == ("Research/confpapers", 1, 0)
+    path = r["obsidian"].removeprefix("obsidian://open?path=")
+    assert r["obsidian"].startswith("obsidian://open?path=") and " " not in path  # quoted: "My%20Vault"
+    assert web.Path(unquote(path)) == inside.resolve() / "index.md"
+    status, r = post(base, "/api/wiki", {"wiki": "elsewhere/notes", "ids": ["iclr24-diff"]})
+    assert status == 200 and r["added"] == 1 and r["obsidian"] == ""  # Obsidian can't open a folder in no vault
+    r = post(base, "/api/wiki", {"wiki": f"{tmp_path.name}/My Vault", "ids": ["iclr24-diff"]})[1]
+    assert r["obsidian"] == "obsidian://open?path=" + quote(str(vault.resolve() / "index.md"), safe="/")  # the vault
+    no_obsidian.write_text("{not json", encoding="utf-8")
+    assert post(base, "/api/wiki", {"wiki": "Research/confpapers", "ids": ["nips23-cot"]})[1]["obsidian"] == ""
 
 
 def test_wiki_errors_reach_the_page(start, tmp_path, monkeypatch):
     mine = tmp_path / "w" / "notes"
     mine.mkdir(parents=True)
-    (mine / "index.md").write_text("# My own index\n")
+    (mine / "index.md").write_text("# My own index\n", encoding="utf-8")
     _, base = start(wikis=[mine])
     status, r = post(base, "/api/wiki", WIKI)
     assert status == 400 and "wasn't written by confpapers" in r["error"]
-    assert (mine / "index.md").read_text() == "# My own index\n"
+    assert (mine / "index.md").read_text(encoding="utf-8") == "# My own index\n"
 
     def denied(*a, **kw):
         raise PermissionError(13, "Permission denied")
