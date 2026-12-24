@@ -1,278 +1,55 @@
 # confpapers
 
-Find, read and cite ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP papers by venue and year, from the command
-line, a local web page or Python. Paper lists come from each conference's official proceedings and are kept in a
-local SQLite file with full-text search, so after the first download a search takes milliseconds.
+**Search ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP papers from your terminal. Offline, in milliseconds.**
+
+[![tests](https://github.com/loevlie/confpapers/actions/workflows/tests.yml/badge.svg)](https://github.com/loevlie/confpapers/actions/workflows/tests.yml) ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue) ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/loevlie/confpapers/main/docs/img/search.png" width="780"
+       alt="confpapers search for sparse autoencoders at ICML 2025: papers shown as cards with authors, highlighted abstract snippets and links">
+</p>
+
+confpapers downloads each conference's official paper list once and keeps it in a local SQLite file. After that, searching is instant and works offline. It also finds who cited a paper, charts where a topic is going, and writes your BibTeX.
+
+## Try it
 
 ```sh
-confpapers search diffusion -v ICLR -y 2024              # downloads ICLR 2024 the first time
-confpapers search '"test-time adaptation"' -v cvpr iccv eccv -y 2023-2025 --compact
-confpapers search -a "Saining Xie" -v all -y 2024-2025
-confpapers search "in-context learning" -v icml neurips -y 2024 -o icl.bib   # .csv .json .jsonl .md .bib .ris .html
-confpapers search -v iclr -y 2024 -P oral --sort title   # ICLR 2024 orals, A to Z
-confpapers cited-by "LoRA: Low-Rank Adaptation of Large Language Models" -v iclr -y 2024   # who cited it
-confpapers references "Attention Is All You Need" --local   # what it cites, among stored papers
-confpapers similar "Denoising Diffusion Probabilistic Models" -v cvpr -y 2024
-confpapers trend "state space model" -v icml neurips iclr -y 2021-2025
-confpapers pdf "sparse autoencoder*" -v icml -y 2024 -d ~/papers
-confpapers serve                                         # browse everything in a local web page
-confpapers sync all 2020-2026                            # download ahead of time
-confpapers status                                        # what's stored
+uv tool install confpapers        # or: pipx install confpapers
+confpapers search "sparse autoencoders" -v icml -y 2025
 ```
 
-`confpapers COMMAND -h` lists a command's options.
-
-## Installing
+## What you can do
 
 ```sh
-uv tool install confpapers      # or: pipx install confpapers; puts `confpapers` on your PATH
-pip install confpapers          # for the Python API in a project
+confpapers search diffusion -v neurips -y 2024 -P oral                 # NeurIPS 2024 orals on diffusion
+confpapers search -a "Kaiming He" -v icml neurips iclr -y 2020-2026    # one person's papers
+confpapers cited-by "LoRA: Low-Rank Adaptation of Large Language Models" -v iclr -y 2024
+confpapers search "in-context learning" -v neurips -y 2024 -o icl.bib  # or .ris .csv .md .html
+confpapers trend diffusion -v icml neurips iclr -y 2016-2026 --title --plot
+confpapers serve                                                       # all of it in a local web page
 ```
 
-Python 3.10 or newer; the only dependencies are `requests` and `lxml`. From a checkout of this repository:
-`uv tool install --editable .`. `confpapers --version` prints the installed version.
+That `trend --plot` line makes this:
 
-## Searching
+<p align="center">
+  <img src="https://raw.githubusercontent.com/loevlie/confpapers/main/docs/img/trend-diffusion.png" width="780"
+       alt="Chart: diffusion papers rose from 0.3% of ICML, NeurIPS and ICLR papers in 2016 to 6.1% in 2026">
+</p>
 
-- Words are ANDed and matched against title and abstract (`--title` for titles only), with stemming:
-  `transformer` also finds "transformers".
-- `=word` turns stemming off for that word: `=agentic` finds "agentic" but not "agent" or "agents".
-  `=agentic*` also finds "agentically" and "AgenticOCR", `="tool use"` is an unstemmed phrase, and `-=word`
-  excludes the exact word. Case and accents still don't matter.
-- `"exact phrase"`, `OR`, `(a OR b) c` and prefix `token*` work. `-word`, `-"phrase"`, `--exclude WORD` and
-  `a NOT b` exclude; a query that starts with `NOT x` means the same as `-x`. `NOT` after `OR` or inside
-  parentheses is an error rather than a guess. Anything else, such as `chain-of-thought` or `C++`, is searched
-  literally. Quote the whole query when it has phrases or exclusions:
-  `confpapers search 'diffusion -video -"text to video"'`.
-- A dash word is an exclusion, so `-video` doesn't mean `-v ideo`. Options with their value attached still work
-  when the value can't be a word: `-vICML`, `-y2024`, `-n50`, `-Poral`, and `-a` followed by a capital letter
-  (`-aKaiming`; `-attention` excludes "attention"). Otherwise put a space after the option.
-- `-a` matches one person in any order; initials (`-a "K. He"`) and missing middle names are fine. Case and
-  accents don't matter.
-- `-v` takes venue names (`neurips`, `nips`, `emnlp-findings`, `all`); `-y` takes `2024`, `2020-2023` or
-  `2019,2022-2024`, up to next year. `-t` picks a track (`main`, `demo`, `industry`, `"datasets and benchmarks"`).
-- `-P oral spotlight` keeps papers presented as orals or spotlights, where the conference schedule says so.
-- `--sort relevance|year|oldest|title`. Relevance is the default; without a query, newest first.
-- Results print 25 at a time; `-n` changes that, and `-o file` exports all matches.
-- If you name both venues and years, anything missing is downloaded first. Otherwise only what's already
-  stored is searched. If one download fails, the rest is still searched. A venue-year with no papers online
-  yet is remembered and not asked for again for a day (a week for years two or more back); `sync --refresh`
-  checks again at once.
-- When some papers in scope have no abstract stored, only their titles can match, and the tool says so.
-  `confpapers abstracts -v CVPR -y 2024` fetches them, or `search ... --abstracts` just for the papers shown.
-
-## Reading results
-
-On a terminal each paper is a card: venue and year (plus oral/spotlight and track), title, authors with the
-one you searched for in bold, an abstract snippet around your query words, and links. `--compact` prints one
-line per paper (with the URL on a second line where the terminal can't make links clickable); `--full` prints
-whole abstracts, every link with its URL, and the BibTeX key.
-
-- Links are the paper's own fields (proceedings page, PDF, OpenReview, arXiv, DOI) plus code, project and data
-  URLs the authors put in the abstract. The Google Scholar, Semantic Scholar and arXiv links are title searches.
-- Titles and links are clickable in terminals that support it (iTerm2, Ghostty, kitty, WezTerm, VS Code,
-  Windows Terminal, VTE-based ones). Cards and `--full` print the paper's URL in plain text too; `--compact`
-  makes the title the link, or prints the URL under it.
-- Text from the sites is printed and exported without control or bidi characters, so a paper's title or link
-  can't move the cursor or disguise a URL.
-- Piped output is plain and stable. `--color always|never|auto` overrides; so do `NO_COLOR`, `FORCE_COLOR` and
-  `FORCE_HYPERLINK=1/0` (e.g. inside tmux, which drops links unless configured to pass them through).
-- `-o list.html` writes a self-contained page (light and dark, a filter box, abstracts, Copy BibTeX);
-  `-o list.md` a numbered Markdown reading list; `.bib` BibTeX with each venue's proceedings name; `.ris` for
-  Zotero/EndNote; `.csv`, `.json`, `.jsonl` for data; `.txt` plain cards. `-f FORMAT` without `-o` prints that
-  format instead.
-
-## Citations
-
-```sh
-confpapers cited-by "Deep Complex Networks"                       # every citing work, most cited first
-confpapers cited-by 2106.09685 -v iclr neurips -y 2024            # only citing papers from those conferences
-confpapers cited-by 10.1145/3065386 -q "medical" --sort year      # DOI; citing papers mentioning "medical"
-confpapers references "LoRA: Low-Rank Adaptation of Large Language Models" -o refs.bib
-confpapers search "state space" -v icml -y 2024 --citations       # add times-cited to search results
-```
-
-- The paper can be a title, DOI, arXiv id or URL, or an OpenAlex id (`W…`). If the title is vague, the
-  closest matches are listed with their ids so you can pick one. If OpenAlex has the preprint and the
-  published version as separate records, they are combined.
-- Citations and references come from [OpenAlex](https://openalex.org). Papers that are in your local store show
-  up under their conference name and official link: `-v/-y` keeps only those, and `--local` keeps papers from
-  any stored conference. Everything else (journals, arXiv, other conferences) appears under OpenAlex's venue
-  name. Citing papers are matched to stored ones by title, by official link (proceedings page or DOI), or by a
-  near-identical title with shared authors.
-- `-y 2024` also narrows the download to citing works from 2023–2024 (a preprint can come a year early).
-  Example: LoRA has 8,322 citing works from 2023–2024 in OpenAlex; fetching them took 42 requests, and 176 of
-  them are ICLR 2024 papers, including all 12 stored ICLR 2024 papers with LoRA in the title.
-- Budget: without a key, OpenAlex gives each network 1,000 credits a day, shared with everyone on it. Each 200
-  citing works cost one credit, a reference list one credit per 100 references, and looking up the paper
-  10 (once; it's cached). Without a key at most 10,000 citing works per query can be fetched (the most cited); the tool says when a
-  list was cut short. A list that would take more than `--max-requests` (default 100) is refused up front, with
-  the number it needs. A free key (`OPENALEX_API_KEY`) gives 10x the daily budget and lists past 10,000.
-- Lists and lookups are cached in the store (compressed, kept 7 days, at most 50 MB; `--refresh` to refetch),
-  so trying other filters on the same paper is free.
-- `--citations` on `search` and `similar` adds each shown paper's citation count from OpenAlex's autocomplete,
-  which costs no credits (one or two requests per paper, cached 7 days).
-- Matching a long citing list against a full store takes about a second in Python. The optional `confpapers-core`
-  package (`pip install confpapers-core`, prebuilt for Linux, macOS and Windows) does the same matching in Rust
-  on every core, 10–20x faster, with identical results; confpapers uses it when it's installed.
-  `CONFPAPERS_PURE=1` turns it off.
-
-## Similar papers and trends
-
-`confpapers similar` takes a stored paper's title or id, or any text such as your own abstract, and lists the
-papers sharing its most distinctive words (the title counts most). It says which stored paper it matched. If
-that paper has no abstract stored, it reads it from the paper's official page first (one request), since a title
-alone is a weak signal.
-
-`confpapers trend QUERY` prints a table of matching papers and their share of each venue-year, a column per venue
-(`-o trend.csv` for a spreadsheet). It takes the same filters as `search`. Venues without stored abstracts can
-only match on titles, which makes them look smaller; `--title` compares like with like.
-
-```sh
-confpapers trend diffusion -v all -y 2016-2026 --title --plot diffusion.png
-```
-
-`--plot` saves a chart: the topic's share of all papers per year with a headline number, and a small chart per
-venue on the same scale (.svg, .png or .html; `--theme light`, `--count`). With no file name it saves
-`trend-<query>.svg` here; `--open` opens it. A .png needs Chrome, Chromium, Edge or Brave installed.
-
-## Browsing in a web page
-
-`confpapers serve` opens a local page for searching what you've downloaded. It has the same query syntax as
-`search`, venue/year/author/track filters and sorting, a matches-per-year grid (counts or % of papers), and
-per-paper links, abstracts, Copy BibTeX and Similar papers. It exports all matches in any format. The URL
-holds the search, so bookmarks work. Keys: `/` search, `j`/`k` move, `o` abstract, `p` PDF, `b` BibTeX,
-`s` similar. It works offline and only listens on this computer (`-p` port, default 8765; `--no-browser`;
-`--host 0.0.0.0` opens it to your network, with a warning). The one
-thing that goes online is the "Fetch missing abstracts" button, which reads the shown papers' official pages like
-`confpapers abstracts`. Exports are written as they're read, so even all 139,000 papers of a full store as JSON
-took under 80 MB of memory in a test; an HTML export holds at most 10,000 papers.
-
-## PDFs
-
-`confpapers pdf QUERY -v ... -y ... -d DIR` downloads the first 25 matches (`-n` for more) from the proceedings
-sites. It needs at least a query, an author, a venue or a year. When there is no official PDF a script may fetch (OpenReview, which hosts ICLR 2017–2023 and
-not-yet-published years, only serves browsers) or the site refuses, it looks for the paper on arXiv and saves
-that version as `..._arXiv.pdf`, labelled "arXiv version; may differ from the camera-ready". arXiv PDFs are
-downloaded 15 s apart, as arxiv.org's robots.txt asks. `--no-arxiv` skips that. Anything still missing is listed
-with its link to open in a browser. Files already in the folder are skipped, so rerunning is cheap.
-
-## Python
+- **Instant.** Full-text search over 139,000 papers takes a few milliseconds.
+- **Official sources.** Proceedings sites and the ACL Anthology, fetched politely (robots.txt, rate limits).
+- **Citations.** Who cited a paper and what it cites, via OpenAlex, matched to conference papers.
+- **Ready to cite.** BibTeX with each venue's proceedings name, RIS for Zotero, Markdown reading lists.
+- **Scriptable.** Plain output when piped, and the same features in Python:
 
 ```python
 import confpapers as cp
 
-ps = cp.papers("ICLR", "2022-2024", query="diffusion -video")      # Results: a list of Paper
-ps = cp.papers(["CVPR", "ECCV"], 2024, author="Kaiming He", presentation="oral", abstracts=True)
-ps.show()                         # cards in the terminal; in Jupyter, ps on its own renders a table
-ps.save("diffusion.html")         # or .bib .ris .csv .json .jsonl .md .txt
-df = ps.to_df()                   # pandas, if installed
-p = ps[0]; p.title, p.authors, p.abstract, p.url, p.pdf, p.track, p.presentation, p.doi
-cp.paper_links(p)                 # [(label, url)]: paper, PDF, OpenReview, arXiv, DOI, code, title searches
-
-cites = cp.cited_by("2106.09685", venues=["ICML", "NeurIPS"], years=2024)  # p.citations = times cited
-refs = cp.references("Attention Is All You Need", local_only=True)
-cp.similar("Denoising Diffusion Probabilistic Models", venues="CVPR", years=2024)
-cp.citation_counts(ps[:20])       # sets p.citations
-rows = cp.trend("diffusion", venues=["ICLR", "NeurIPS"])           # [(venue, year, matches, papers)]
-cp.plot_trend("diffusion", "all", "2016-2026", "diffusion.svg", title_only=True)   # or .html, .png
-# venues can be a name, a list, or "all"; cp.plot has the chart functions (trend_svg, save_trend)
-cp.serve()                        # the web page
+ps = cp.papers("ICLR", 2024, query="diffusion -video")
+ps.show()
+ps.save("diffusion.bib")
 ```
 
-`papers`, `cited_by`, `references` and `similar` return `Results`, a list with `show()`, `save()`, `to_df()`,
-`to_bibtex()`, `to_markdown()`, `to_html()`, `links()` and `summary()`. `cited_by` and `references` raise
-`cp.Ambiguous` (with `.candidates`) for a vague title and `cp.OverBudget` when a list would take more than
-`max_requests` (default 100; `None` for no limit) or more credits than are left today. `cp.Store()` gives the
-lower-level store (`search`, `count`, `trend`, `similar`, `by_ids`, `fetch_abstracts`).
+**[Read the full guide](https://github.com/loevlie/confpapers/blob/main/docs/guide.md)** for query syntax, citations, PDFs, coverage by venue and year, and the data format.
 
-## Coverage and sources
-
-| Venue | Years | Source | Abstracts |
-|---|---|---|---|
-| ICML | 2013+ | proceedings.mlr.press (BibTeX) | included |
-| NeurIPS | 1987+ | proceedings.neurips.cc | `confpapers abstracts` |
-| ICLR | 2013+ | iclr.cc archives and schedules (2013–2023), proceedings.iclr.cc (2024+) | most to 2023 (see below); 2024+ `confpapers abstracts` |
-| CVPR, ICCV | 2013+ | openaccess.thecvf.com | `confpapers abstracts` |
-| ECCV | 2018+ | ecva.net | `confpapers abstracts` |
-| EMNLP | 2007+ | ACL Anthology | included from 2017; earlier years have none |
-| EMNLP-Findings | 2020+ | ACL Anthology | included |
-
-- **Tracks.** Main-conference papers only, no workshops. NeurIPS keeps its Datasets & Benchmarks track and
-  EMNLP its demo and industry tracks; `-t` filters on them. Findings of EMNLP is a separate venue.
-- **Oral/spotlight** comes from each conference's schedule pages, where they mark it: NeurIPS 2013+ (not
-  2022), ICML 2021+, ICLR 2018+ (not 2020, which was virtual), CVPR 2024+ and ECCV 2024+. `confpapers status`
-  shows the counts per venue-year. If a schedule marks papers after you downloaded the venue-year,
-  `confpapers sync ICLR 2024 --refresh` picks the marks up (abstracts you fetched are kept, and so are marks if
-  the schedule can't be read).
-- **Years without proceedings yet** (e.g. a conference that just happened) come from the conference's own
-  schedule page. When the proceedings appear, run `confpapers sync NeurIPS 2025 --refresh`. `status` shows
-  which source each year came from.
-- **ICLR 2013–2023** has no official bulk metadata that scripts may use, so the tool reads iclr.cc's
-  archive and schedule pages. Missing authors and abstracts are then filled from
-  [OpenAlex](https://openalex.org), arXiv and, failing those, [Semantic Scholar](https://www.semanticscholar.org),
-  matching on title. Without an API key Semantic Scholar is often rate-limited; when it is, `sync` says what's
-  missing and how to retry. Set `S2_API_KEY` (free) to avoid that.
-  - iclr.cc's 2018 schedule credits papers to the wrong people, so 2018 authors come from OpenAlex and
-    each paper's own iclr.cc page, which is correct.
-  - ICLR 2017 has no per-paper pages, so authors and abstracts that OpenAlex lacks depend on Semantic
-    Scholar: `confpapers sync ICLR 2017 --refresh` when it isn't rate-limiting.
-  - Some ICLR 2019 schedule cards on iclr.cc show another event's data (titles such as "Coffee Break"). Their
-    titles are recovered from arXiv by matching the authors; the few that can't be are left out.
-- **Abstract fetching** reads one official page per paper, at most 4 requests a second per site (a full
-  NeurIPS year takes about 20 minutes), and also fills in missing authors. It saves as it goes, so Ctrl-C and
-  rerunning is fine.
-  PDF-extraction codes such as `(cid:173)` are removed from abstracts.
-- **Downloads.** Different sites download at the same time; each site gets at most 4 requests a second, or
-  less if its `robots.txt` sets a Crawl-delay (arxiv.org asks for 15 s). Pages a site's `robots.txt` disallows
-  are never requested. The documented APIs are paced by their own terms instead: arXiv's API one call every
-  3 s, OpenAlex 10 a second, Semantic Scholar 1 a second.
-- Not covered: ECCV before 2018 (Springer only), ICML before 2013 (not on PMLR), EMNLP before 2007.
-- The conference sites' `robots.txt` disallows `/static`, where their bulk JSON lives, so this tool never
-  reads from it (robots.txt rules are checked before every request). OpenReview and DBLP require bot checks, so they aren't used either.
-- Thank you to arXiv for use of its open access interoperability.
-
-## Caveats
-
-- **A site can refuse requests.** openaccess.thecvf.com (CVPR, ICCV) sometimes answers every request with
-  HTTP 403. The tool then leaves that site alone for 10 minutes and says so once. A "slow down" answer (429
-  or 503) pauses every request to that site for as long as it asks (up to a minute; longer, and the site is
-  left alone for that long, at most 10 minutes). While a site refuses, its listings and abstracts
-  can't be downloaded until it answers again (what's stored keeps working), and `pdf` tries arXiv instead.
-- Searches over venue-years without stored abstracts (NeurIPS, CVPR, ICCV, ECCV and ICLR 2024+ until you
-  fetch them, EMNLP before 2017) only see titles.
-- `cited-by` and `references` only know what OpenAlex knows; its citation counts lag a little and can differ
-  from Google Scholar's.
-- arXiv PDFs are preprints and may differ from the published paper.
-
-## Data
-
-Everything lives in `~/.confpapers/papers.db` (set `CONFPAPERS_HOME` to move it). It's plain SQLite: table
-`papers` (`authors` is a JSON list, `tkey` a normalised title for matching), full-text index `fts`, `syncs`
-(what was downloaded when), `unavailable` (venue-years with no papers online yet, and when that was checked),
-and `citing`, the cache of OpenAlex lists and lookups. The schema version is in
-`PRAGMA user_version`, and newer versions upgrade older files in place. It runs in WAL mode, so
-`papers.db-wal` and `papers.db-shm` files appear while it's open.
-
-```sh
-sqlite3 ~/.confpapers/papers.db "SELECT venue, year, COUNT(*) FROM papers GROUP BY 1, 2"
-```
-
-## License
-
-Apache-2.0; see `LICENSE` and `NOTICE`. Paper metadata belongs to its publishers and is downloaded from their
-sites to your computer; this repository contains no paper data.
-
-## Development
-
-```sh
-uv run --group dev pytest      # offline tests; parsers run on trimmed copies of the real pages
-```
-
-Each venue is one function in `confpapers/sources.py` that returns `list[Paper]`. The command line is
-`confpapers/cli.py`; it imports only the standard library up front so it starts instantly.
-
-`core/` is the optional Rust extension (PyO3 and rayon; one abi3 wheel per platform covers Python 3.10+). To
-build and test it: `cd core && maturin develop --release && cd .. && pytest tests/test_core.py`, which checks it
-against the pure-Python matcher. Tagging `core-vX.Y.Z` builds the wheels and publishes them
-(`.github/workflows/core.yml`).
+Apache-2.0 licensed. Not on PyPI yet? `uv tool install git+https://github.com/loevlie/confpapers`

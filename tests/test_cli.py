@@ -684,3 +684,19 @@ def test_future_years_are_one_line_and_never_fetched(capsys):
     assert err.count("skipped") == 1 and f"{last + 1}-{last + 177}" in err
     cli._ensure(FakeStore(), ["ICML"], [last + 5], all_venues=True)
     assert len(asked) == 1  # nothing left to ensure
+
+
+@pytest.mark.parametrize("doc", ["README.md", "docs/guide.md"])
+def test_doc_examples_parse(doc):
+    """Every `confpapers ...` command in the docs' sh blocks is accepted by the parser as written."""
+    import re
+    from pathlib import Path
+    text = (Path(__file__).parent.parent / doc).read_text(encoding="utf-8")
+    blocks = re.findall(r"```sh\n(.*?)```", text, re.S)
+    commands = [shlex.split(line, comments=True)[1:] for b in blocks for line in b.splitlines()
+                if line.startswith("confpapers ")]
+    assert len(commands) >= 6, doc
+    for argv in commands:
+        if argv and argv[0] in cli._QUERY_COMMANDS:
+            argv = argv[:1] + [" " + x if cli._excluded(x) else x for x in argv[1:]]
+        cli.parser().parse_args(argv)
