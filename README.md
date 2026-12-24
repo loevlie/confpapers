@@ -17,6 +17,7 @@ how topics grow, and gives coding agents a research wiki that cites only real pa
 
 ```sh
 uv tool install confpapers        # or: pipx install confpapers
+brew install loevlie/tap/confpapers
 ```
 
 Then choose the conferences and years to keep. `setup` downloads them with a progress bar per conference:

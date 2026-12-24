@@ -14,6 +14,7 @@ run offline in milliseconds. It works from the command line, a local web page an
 
 ```sh
 uv tool install confpapers            # or: pipx install confpapers
+brew install loevlie/tap/confpapers   # Homebrew, built from the PyPI release
 uv tool install "confpapers[fast]"    # with the optional Rust extension for citation matching
 pip install confpapers                # for the Python API in a project
 ```
