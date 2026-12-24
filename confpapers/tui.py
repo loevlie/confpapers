@@ -1,4 +1,4 @@
-"""The interactive part of `confpapers setup`: a conference and year picker, and live download progress.
+"""The interactive part of `confpapers setup`: three short questions, then live download progress.
 
 Standard library only. Keys are read in cbreak mode on Unix and with msvcrt on Windows. Everything is drawn on
 stderr, so stdout stays free for the output of the command that started setup.
@@ -31,10 +31,33 @@ NAMES = {
     "EMNLP-Findings": "Findings of EMNLP",
 }
 DEFAULT_VENUES = ["ICML", "NeurIPS", "ICLR"]
-_FANCY = dict(more="…", sep="·", on="◉", off="○", cursor="❯", left="◂", right="▸", bar="━", rest="─", ok="✓", fail="✗", dash="–",
-              spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", keys="↑↓ move   space select   a all   ←→ years   enter download   q quit")
-_PLAIN = dict(more="...", sep="-", on="(x)", off="( )", cursor=">", left="<", right=">", bar="#", rest="-", ok="ok", fail="x", dash="-",
-              spin="|/-\\", keys="up/down move   space select   a all   left/right years   enter download   q quit")
+_FANCY = dict(more="…", sep="·", on="◉", off="○", cursor="❯", bar="━", rest="─", ok="✓", fail="✗", dash="–",
+              rail="│", end="└", active="◆", done="◇", spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+_PLAIN = dict(more="...", sep="-", on="(x)", off="( )", cursor=">", bar="#", rest="-", ok="ok", fail="x", dash="-",
+              rail="|", end="`", active="*", done="o", spin="|/-\\")
+FIELDS = [("Machine learning", ["ICML", "NeurIPS", "ICLR"]), ("Computer vision", ["CVPR", "ICCV", "ECCV"]),
+          ("Language", ["EMNLP", "EMNLP-Findings"]), ("Everything", list(VENUES))]
+YEAR_SPANS = [("Last 3 years", 3), ("Last 5 years", 5), ("Last 10 years", 10)]
+# Papers per venue-year, for the sizes setup shows before downloading.
+PAPERS = {
+    "ICML": {2013: 283, 2014: 310, 2015: 270, 2016: 322, 2017: 434, 2018: 621, 2019: 773, 2020: 1084, 2021: 1183,
+             2022: 1233, 2023: 1828, 2024: 2610, 2025: 3330, 2026: 6552},
+    "NeurIPS": {1987: 90, 1988: 94, 1989: 101, 1990: 143, 1991: 144, 1992: 127, 1993: 158, 1994: 140, 1995: 152,
+                1996: 152, 1997: 150, 1998: 151, 1999: 150, 2000: 152, 2001: 197, 2002: 207, 2003: 198, 2004: 207,
+                2005: 207, 2006: 204, 2007: 217, 2008: 250, 2009: 262, 2010: 292, 2011: 306, 2012: 370, 2013: 360,
+                2014: 411, 2015: 403, 2016: 569, 2017: 679, 2018: 1009, 2019: 1428, 2020: 1898, 2021: 2334,
+                2022: 2834, 2023: 3540, 2024: 4493, 2025: 5857, 2026: 9094},
+    "ICLR": {2013: 24, 2014: 35, 2015: 31, 2016: 80, 2017: 198, 2018: 336, 2019: 495, 2020: 687, 2021: 860, 2022: 1095,
+             2023: 1584, 2024: 2260, 2025: 3703, 2026: 5351},
+    "CVPR": {2013: 471, 2014: 540, 2015: 602, 2016: 643, 2017: 783, 2018: 979, 2019: 1294, 2020: 1466, 2021: 1660,
+             2022: 2074, 2023: 2353, 2024: 2716, 2025: 2871, 2026: 4042},
+    "ICCV": {2013: 454, 2015: 526, 2017: 621, 2019: 1075, 2021: 1612, 2023: 2156, 2025: 2701},
+    "ECCV": {2018: 776, 2020: 1358, 2022: 1645, 2024: 2387, 2026: 2834},
+    "EMNLP": {2007: 131, 2008: 114, 2009: 163, 2010: 125, 2011: 149, 2012: 139, 2013: 205, 2014: 226, 2015: 312,
+              2016: 264, 2017: 344, 2018: 577, 2019: 725, 2020: 780, 2021: 889, 2022: 935, 2023: 1176, 2024: 1441,
+              2025: 2079, 2026: 3056},
+    "EMNLP-Findings": {2020: 447, 2021: 424, 2022: 548, 2023: 1059, 2024: 1003, 2025: 1405, 2026: 2478},
+}
 
 
 def interactive(stream=None) -> bool:
@@ -46,16 +69,6 @@ def interactive(stream=None) -> bool:
 
 def latest_year(today: date | None = None) -> int:
     return (today or date.today()).year
-
-
-def year_choices(today: date | None = None) -> list[tuple[str, str]]:
-    """(label, saved form) for each preset on the Years row. "2024-" means 2024 to the latest year."""
-    last, d = latest_year(today), _FANCY["dash"]
-    return [(f"{last}", f"{last}-"),
-            (f"{last - 2}{d}{last}  last 3 years", f"{last - 2}-"),
-            (f"{last - 4}{d}{last}  last 5 years", f"{last - 4}-"),
-            (f"{last - 9}{d}{last}  last 10 years", f"{last - 9}-"),
-            ("All years", "all")]
 
 
 def resolve_years(spec: str, last: int) -> list[int]:
@@ -195,62 +208,124 @@ def _end(out) -> None:
     out.flush()
 
 
-def pick(store, saved: dict | None = None, keys=None, out=None, today: date | None = None, width: int | None = None):
-    """Let the user choose conferences and years. Returns (venues, saved form of the years), or None if they quit.
+def _estimate(pairs) -> int:
+    """About how many papers these venue-years hold: the stored count of each, or the venue's latest for a newer
+    year."""
+    total = 0
+    for v, y in pairs:
+        known = PAPERS.get(v, {})
+        total += known.get(y) or (known[max(known)] if known and y > max(known) else 0)
+    return total
 
-    saved: an earlier choice, {"venues": [...], "years": "2024-"}, to start from. keys: key names to use instead
-    of the keyboard (for tests)."""
+
+def _about(n: int) -> str:
+    return f"about {n:,}" if n < 1000 else f"about {round(n, -3):,}"
+
+
+class _Step:
+    """One question: a list to pick from (select), a checklist (multi) or a yes/no (confirm)."""
+
+    def __init__(self, kind: str, title: str, options=(), row: int = 0, chosen=()):
+        self.kind, self.title, self.options, self.row = kind, title, list(options), row
+        self.chosen = set(chosen)
+
+
+def pick(store, saved: dict | None = None, keys=None, out=None, today: date | None = None, width: int | None = None):
+    """Ask, in three short steps, which conferences and years to keep. Returns (venues, saved form of the years),
+    or None if the user quits.
+
+    Enter takes the highlighted answer at every step. saved: an earlier choice, {"venues": [...], "years": "2024-"},
+    to start from. keys: key names to use instead of the keyboard (for tests)."""
     out = out or sys.stderr
     g, st = _glyphs(out), _Style(use_color("auto", out))
-    have = store.synced()
-    saved = saved or {}
-    chosen = [v for v in VENUES if v in (saved.get("venues") or {v for v, _ in have} or DEFAULT_VENUES)]
-    chosen = set(chosen or DEFAULT_VENUES)
-    presets = [(label.replace(_FANCY["dash"], g["dash"]), spec) for label, spec in year_choices(today)]
-    specs = [spec for _, spec in presets]
-    yi = specs.index(saved["years"]) if saved.get("years") in specs else 1
-    row, note, last = 0, "", latest_year(today)
-    cols = width or min(shutil.get_terminal_size((100, 24)).columns, 110)
+    have, saved, last = store.synced(), saved or {}, latest_year(today)
     screen = _Screen(out, width)
 
-    def lines(done: bool = False) -> list[str]:
-        label, spec = presets[yi]
-        if done:
-            names = ", ".join(v for v in VENUES if v in chosen)
-            return ["", "  " + st("confpapers setup", 1),
-                    "  " + st(g["ok"], 32, 1) + f" {names}  {st(years_label(spec, last, g['dash']), 1)}"]
-        years = resolve_years(spec, last)
-        pairs = venue_years([v for v in VENUES if v in chosen], years)
-        new = [p for p in pairs if p not in have]
-        out_lines = ["", "  " + st("confpapers setup", 1),
-                     "  " + st("Choose what to keep on this computer. Searches then run offline.", 2), ""]
-        name_w = cols - 2 - 2 - len(g["off"]) - 2 - 16 - 2 - 2 - 9 - 12
-        for i, v in enumerate(VENUES):
-            on, here = v in chosen, i == row
-            cursor = st(g["cursor"], 1) if here else " "
-            mark = st(g["on"], 1, f"38;5;{venue_color(v)}") if on else st(g["off"], 2)
-            span = f"{FIRST_YEAR[v]}{g['dash']}{last if v != 'ICCV' else last - (last % 2 == 0)}"
-            stored = sum(1 for (sv, _) in have if sv == v)
-            line = f"  {cursor} {mark}  {st.badge(v, 16, on)}"
-            if name_w >= 12:
-                name = NAMES[v] if len(NAMES[v]) <= name_w else NAMES[v][:name_w - len(g["more"])] + g["more"]
-                line += "  " + st(f"{name:<{name_w}}", *(() if on or here else (2,)))
-            line += "  " + st(f"{span:<9}", 2)
-            if stored:
-                line += "  " + st(f"{stored} stored", 2)
-            out_lines.append(line)
-        span, _, hint = label.partition("  ")
-        shown = st(span, 1) + (st("  " + hint, 2) if hint else "")
-        out_lines += ["", f"  Years   {st(g['left'], 2)} {shown} {st(g['right'], 2)}", ""]
-        n = len(chosen)
-        sep = f"  {g['sep']}  "
-        summary = f"{n} conference{'s' * (n != 1)}{sep}{len(new)} venue-year{'s' * (len(new) != 1)} to download"
-        if len(pairs) > len(new):
-            summary += f"{sep}{len(pairs) - len(new)} already stored"
-        out_lines.append("  " + summary)
-        out_lines.append("  " + (st(note, 31) if note else ""))
-        out_lines.append("  " + st(g["keys"], 2))
+    fields = [(label, list(vs)) for label, vs in FIELDS]
+    if saved.get("venues") and saved["venues"] not in [vs for _, vs in fields]:
+        fields.insert(0, ("As before", list(saved["venues"])))
+    field_row = next((i for i, (_, vs) in enumerate(fields) if vs == saved.get("venues")), 0)
+    spans = [(label, f"{last - n + 1}-") for label, n in YEAR_SPANS] + [("All years", "all")]
+    if saved.get("years") and saved["years"] not in [spec for _, spec in spans]:
+        spans.insert(0, ("As before", saved["years"]))
+    years_row = next((i for i, (_, spec) in enumerate(spans) if spec == saved.get("years")), 0)
+
+    field = _Step("select", "What do you work on?", fields + [("Choose conferences", None)], field_row)
+    custom = _Step("multi", "Which conferences?", [(v, [v]) for v in VENUES], 0,
+                   saved.get("venues") or DEFAULT_VENUES)
+    years = _Step("select", "Which years?", spans, years_row)
+    confirm = _Step("confirm", "")
+    done: list[tuple[str, str]] = []  # (question, answer) of the steps answered
+    step, note = field, ""
+
+    def venues() -> list[str]:
+        vs = field.options[field.row][1]
+        return [v for v in VENUES if v in custom.chosen] if vs is None else vs
+
+    def todo(spec: str) -> list[tuple[str, int]]:
+        return [p for p in venue_years(venues(), resolve_years(spec, last)) if p not in have]
+
+    def rail(text: str = "") -> str:
+        return "  " + st(g["rail"], 2) + ("  " + text if text else "")
+
+    def option_lines() -> list[str]:
+        rows = []
+        if step.kind == "select" and step is field:
+            w = max(len(label) for label, _ in step.options) + 3
+            for i, (label, vs) in enumerate(step.options):
+                here = i == step.row
+                detail = "pick any combination" if vs is None else ("all 8 conferences" if vs == list(VENUES)
+                                                                     else ", ".join(vs))
+                rows.append(rail(f"{st(g['cursor'], 36) if here else ' '} "
+                                 f"{st(f'{label:<{w}}', *((1, 36) if here else ()))}{st(detail, 2)}"))
+        elif step.kind == "select":
+            for i, (label, spec) in enumerate(step.options):
+                here = i == step.row
+                span = years_label(spec, last, g["dash"]) if spec != "all" else \
+                    f"{min(FIRST_YEAR[v] for v in venues())}{g['dash']}{last}"
+                n = todo(spec)
+                size = (f"{_about(_estimate(n))} papers" if n else "already stored")
+                rows.append(rail(f"{st(g['cursor'], 36) if here else ' '} "
+                                 f"{st(f'{label:<15}', *((1, 36) if here else ()))}"
+                                 f"{st(f'{span:<12}', 2)}{st(size, 2)}"))
+        elif step.kind == "multi":
+            for i, (v, _) in enumerate(step.options):
+                here, on = i == step.row, v in step.chosen
+                mark = st(g["on"], 1, f"38;5;{venue_color(v)}") if on else st(g["off"], 2)
+                rows.append(rail(f"{st(g['cursor'], 36) if here else ' '} {mark}  {st.badge(v, 16, on)}  "
+                                 f"{st(NAMES[v], *(() if on or here else (2,)))}"))
+        return rows
+
+    def lines(final: bool = False) -> list[str]:
+        out_lines = ["", "  " + st("confpapers setup", 1), ""]
+        for question, answer in done:
+            out_lines += ["  " + st(g["done"], 32) + "  " + st(question, 2), rail(answer), rail()]
+        if final:
+            return out_lines[:-1]
+        if step.kind == "confirm":
+            n = todo(years.options[years.row][1])
+            question = (f"Download {_about(_estimate(n))} papers from {len(n)} venue-year{'s' * (len(n) != 1)}?")
+            out_lines.append("  " + st(g["active"], 36) + "  " + question + "  " + st("(Y/n)", 2))
+            out_lines.append(rail(st("Progress is saved as it goes, so you can stop with Ctrl-C and resume.", 2)))
+        else:
+            hint = "  " + st("space to select, enter to continue", 2) if step.kind == "multi" else ""
+            out_lines.append("  " + st(g["active"], 36) + "  " + step.title + hint)
+            out_lines += option_lines()
+        if note:
+            out_lines.append(rail(st(note, 33)))
+        legend = {"select": "↑↓ move   enter select", "multi": "↑↓ move   space select   a all   enter continue",
+                  "confirm": "enter yes   n no"}[step.kind]
+        legend += "   esc back" if trail else "   esc quit"
+        if g is _PLAIN:
+            legend = legend.replace("↑↓", "up/down")
+        out_lines.append("  " + st(g["end"], 2) + "  " + st(legend, 2))
         return out_lines
+
+    trail: list[_Step] = []  # the steps answered, to go back to with esc
+
+    def answer(question: str, text: str) -> None:
+        done.append((question, text))
+        trail.append(step)
 
     ctx = _Keys() if keys is None else contextlib.nullcontext(iter(keys))
     _start(out)
@@ -259,26 +334,54 @@ def pick(store, saved: dict | None = None, keys=None, out=None, today: date | No
         with ctx as stream:
             for key in stream:
                 note = ""
-                if key in ("up", "k"):
-                    row = (row - 1) % len(VENUES)
-                elif key in ("down", "j"):
-                    row = (row + 1) % len(VENUES)
-                elif key in ("space", "x"):
-                    chosen ^= {VENUES[row]}
-                elif key == "a":
-                    chosen = set() if len(chosen) == len(VENUES) else set(VENUES)
-                elif key in ("left", "h"):
-                    yi = max(0, yi - 1)
-                elif key in ("right", "l"):
-                    yi = min(len(presets) - 1, yi + 1)
-                elif key == "enter":
-                    if chosen:
-                        screen.draw(lines(done=True))
-                        return [v for v in VENUES if v in chosen], presets[yi][1]
-                    note = "Select at least one conference with space."
-                elif key in ("q", "esc"):
-                    screen.draw(["", "  " + st("confpapers setup", 1), "  Nothing downloaded."])
+                if key in ("q", "\x03"):
+                    screen.draw(lines(final=True) + ["  " + st("Nothing downloaded.", 2)])
                     return None
+                if key == "esc" or (step is confirm and key in ("n", "N")):
+                    if not trail:
+                        screen.draw(lines(final=True) + ["  " + st("Nothing downloaded.", 2)])
+                        return None
+                    done.pop()
+                    step = trail.pop()
+                    screen.draw(lines())
+                    continue
+                if step.kind in ("select", "multi") and key in ("up", "k"):
+                    step.row = (step.row - 1) % len(step.options)
+                elif step.kind in ("select", "multi") and key in ("down", "j"):
+                    step.row = (step.row + 1) % len(step.options)
+                elif step.kind == "select" and key.isdigit() and 1 <= int(key) <= len(step.options):
+                    step.row = int(key) - 1
+                    key = "enter"
+                elif step.kind == "multi" and key in ("space", "x"):
+                    step.chosen ^= {step.options[step.row][0]}
+                elif step.kind == "multi" and key == "a":
+                    step.chosen = set() if len(step.chosen) == len(VENUES) else set(VENUES)
+                elif step.kind == "multi" and key in ("left", "right"):
+                    note = "Use space to select a conference, enter to continue."
+                if key == "enter" or (step is confirm and key in ("y", "Y")):
+                    if step is field:
+                        label, vs = field.options[field.row]
+                        if vs is None:
+                            step = custom
+                        else:
+                            answer("What do you work on?", f"{label}  {st(', '.join(vs), 2)}")
+                            step = years
+                    elif step is custom:
+                        if not custom.chosen:  # enter with nothing ticked takes the highlighted one
+                            custom.chosen = {custom.options[custom.row][0]}
+                        answer("Which conferences?", ", ".join(venues()))
+                        step = years
+                    elif step is years:
+                        label, spec = years.options[years.row]
+                        answer("Which years?", years_label(spec, last, g["dash"]) if spec != "all" else "All years")
+                        if not todo(spec):
+                            screen.draw(lines(final=True) + ["  " + st(g["ok"], 32) + " Everything you chose is "
+                                                             "already stored."])
+                            return venues(), spec
+                        step = confirm
+                    elif step is confirm:
+                        screen.draw(lines(final=True))
+                        return venues(), years.options[years.row][1]
                 screen.draw(lines())
         return None
     finally:
@@ -286,35 +389,46 @@ def pick(store, saved: dict | None = None, keys=None, out=None, today: date | No
 
 
 def ask(store, saved: dict | None = None, read=input, out=None, today: date | None = None):
-    """pick() as plain questions, for terminals that can't draw it. Returns (venues, saved form) or None."""
+    """pick() as numbered questions, for terminals that can't draw it. Returns (venues, saved form) or None."""
     from .sources import venue_name
     out = out or sys.stderr
-    saved = saved or {}
-    last = latest_year(today)
-    default_v = saved.get("venues") or sorted({v for v, _ in store.synced()}, key=VENUES.index) or DEFAULT_VENUES
-    print(f"Conferences: {', '.join(VENUES)}", file=out)
-    while True:
-        text = read(f"Which ones? (names, or all) [{' '.join(default_v)}]: ").strip()
-        try:
-            venues = (list(VENUES) if text.lower() == "all" else
-                      list(dict.fromkeys(venue_name(v) for v in text.replace(",", " ").split())) or default_v)
-            break
-        except ValueError as e:
-            print(e, file=out)
-    default_y = saved.get("years") or f"{last - 2}-"
-    while True:
-        text = read(f"Which years? (2024, 2020-{last}, or all) [{years_label(default_y, last)}]: ").strip()
-        spec = text.lower() or default_y
-        try:
-            if spec != "all" and not spec.endswith("-"):
-                years = resolve_years(spec, last)
-                if not years:
-                    raise ValueError("no years")
-                spec = f"{years[0]}-" if years == list(range(years[0], last + 1)) else spec
-            resolve_years(spec, last)
-            break
-        except ValueError as e:
-            print(e, file=out)
+    saved, last, have = saved or {}, latest_year(today), store.synced()
+
+    def choose(question: str, options: list[str], default: int = 1) -> int:
+        print(question, file=out)
+        for i, text in enumerate(options, 1):
+            print(f"  {i}) {text}", file=out)
+        while True:
+            text = read(f"Number [{default}]: ").strip()
+            if not text:
+                return default - 1
+            if text.isdigit() and 1 <= int(text) <= len(options):
+                return int(text) - 1
+            print(f"Type a number from 1 to {len(options)}.", file=out)
+
+    fields = [(label, vs) for label, vs in FIELDS]
+    i = choose("What do you work on?", [f"{label:<18} {', '.join(vs)}" for label, vs in fields] +
+               ["Choose conferences"])
+    if i < len(fields):
+        venues = fields[i][1]
+    else:
+        default = saved.get("venues") or DEFAULT_VENUES
+        while True:
+            text = read(f"Conferences, separated by spaces ({', '.join(VENUES)}) [{' '.join(default)}]: ").strip()
+            try:
+                venues = list(dict.fromkeys(venue_name(v) for v in text.replace(",", " ").split())) or default
+                break
+            except ValueError as e:
+                print(e, file=out)
+    spans = [(label, f"{last - n + 1}-") for label, n in YEAR_SPANS] + [("All years", "all")]
+    sizes = [_estimate([p for p in venue_years(venues, resolve_years(spec, last)) if p not in have])
+             for _, spec in spans]
+    j = choose("Which years?", [f"{label:<14} {years_label(spec, last):<10} "
+                                f"{f'{_about(n)} papers' if n else 'already stored'}"
+                                for (label, spec), n in zip(spans, sizes)])
+    spec = spans[j][1]
+    if sizes[j] and read(f"Download {_about(sizes[j])} papers? [Y/n]: ").strip().lower() in ("n", "no"):
+        return None
     return venues, spec
 
 
@@ -412,8 +526,9 @@ def download(store, venues, years, out=None, tips: bool = True) -> int:
         out.write("\n  Stopped. What finished is saved; run confpapers sync to download the rest.\n")
         raise SystemExit(130)
     out.write("\n  " + st(g["ok"], 32, 1) + f" Stored {papers:,} papers in {took}.\n")
-    for e in errors:
-        out.write("  " + st(g["fail"], 31) + f" {e}\n")
+    for e in group_failures(errors, g["dash"]):
+        text = textwrap.fill(e, max(40, screen.cols - 6), subsequent_indent="    ")
+        out.write("  " + st(g["fail"], 31) + " " + text + "\n")
     if errors:
         out.write("  Run confpapers sync later to retry.\n")
     for note in list(dict.fromkeys(notes))[:5]:
@@ -425,6 +540,29 @@ def download(store, venues, years, out=None, tips: bool = True) -> int:
                   "        confpapers serve\n")
     out.flush()
     return len(errors)
+
+
+def group_failures(errors: list[str], dash: str = "-") -> list[str]:
+    """One line per cause: "CVPR 2013: refused" and "CVPR 2014: refused" become "CVPR 2013-2014: refused"."""
+    causes: dict[str, dict[str, list[int]]] = {}
+    for e in errors:
+        m = re.match(r"(\S+) (\d{4}): (.*)", e, re.S)
+        if not m:
+            causes.setdefault(e, {})
+            continue
+        causes.setdefault(m[3], {}).setdefault(m[1], []).append(int(m[2]))
+    out = []
+    for cause, venues in causes.items():
+        if not venues:
+            out.append(cause)
+            continue
+        named = []
+        for v in sorted(venues, key=lambda v: VENUES.index(v) if v in VENUES else len(VENUES)):
+            ys = sorted(venues[v])
+            span = f"{ys[0]}" if len(ys) == 1 else f"{ys[0]}{dash}{ys[-1]}" if len(ys) > 2 else f"{ys[0]}, {ys[1]}"
+            named.append(f"{v} {span}")
+        out.append(f"{', '.join(named)}: {cause}")
+    return out
 
 
 def _elapsed(s: float) -> str:

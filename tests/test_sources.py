@@ -612,6 +612,19 @@ def test_cvf_day_pages(monkeypatch):
     assert [p.title for p in sources.cvf("CVPR", 2019)] == ["First", "Second"]
 
 
+def test_cvpr_falls_back_to_the_schedule_when_openaccess_refuses(monkeypatch):
+    def refused(venue, year):
+        raise sources.Refused("openaccess.thecvf.com is refusing requests (HTTP 403 Forbidden)")
+    monkeypatch.setattr(sources, "cvf", refused)
+    monkeypatch.setattr(sources, "schedule", lambda venue, year: [
+        sources.Paper(venue, year, "Scheduled Paper", ["Ann Lee"], url="https://cvpr.thecvf.com/virtual/2024/poster/1")])
+    with pytest.warns(UserWarning, match="CVPR 2024: openaccess.thecvf.com didn't answer, so the conference schedule"):
+        assert [p.title for p in sources._listing("CVPR", 2024)] == ["Scheduled Paper"]
+    for venue, year in (("CVPR", 2019), ("ICCV", 2025)):  # no schedule listing to fall back on
+        with pytest.raises(sources.Refused):
+            sources._listing(venue, year)
+
+
 def test_refused_site_is_left_alone(monkeypatch, recwarn):
     asked = []
 

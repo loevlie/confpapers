@@ -68,47 +68,88 @@ class Terminal(io.StringIO):
     encoding = "utf-8"
 
 
-def test_pick_with_the_keyboard(store):
+def pick(store, keys, saved=None):
     out = Terminal()
-    got = tui.pick(store, keys=["down", "down", "down", "space", "right", "enter"], out=out, today=TODAY,
-                   width=100)
-    assert got == (["ICML", "NeurIPS", "ICLR", "CVPR"], "2022-")
-    screen = out.getvalue()
-    assert "3 conferences" in screen and "4 conferences" in screen and "2022–2026" in screen
-    assert "✓ ICML, NeurIPS, ICLR, CVPR" in screen
+    return tui.pick(store, saved, keys=keys, out=out, today=TODAY, width=100), out.getvalue()
+
+
+def test_enter_alone_takes_the_suggested_answers(store):
+    got, screen = pick(store, ["enter", "enter", "enter"])
+    assert got == (["ICML", "NeurIPS", "ICLR"], "2024-")
+    assert "What do you work on?" in screen and "Which years?" in screen and "(Y/n)" in screen
+    assert "Download about 4" in screen  # an estimate of the papers, before anything is fetched
     assert screen.endswith("\x1b[?25h")  # the cursor is shown again
 
 
-def test_pick_needs_a_conference_and_can_be_quit(store):
-    out = io.StringIO()
-    assert tui.pick(store, keys=["a", "a", "enter", "q"], out=out, today=TODAY) is None
-    assert "Select at least one conference" in out.getvalue()
-    assert tui.pick(store, keys=["esc"], out=io.StringIO(), today=TODAY) is None
+def test_choose_conferences(store):
+    got, screen = pick(store, ["5", "down", "down", "down", "space", "enter", "down", "enter", "y"])
+    assert got == (["ICML", "NeurIPS", "ICLR", "CVPR"], "2022-")
+    assert "space to select, enter to continue" in screen
 
 
-def test_pick_starts_from_the_saved_choice(store):
-    got = tui.pick(store, {"venues": ["EMNLP"], "years": "all"}, keys=["enter"], out=io.StringIO(), today=TODAY)
-    assert got == (["EMNLP"], "all")
+def test_enter_with_nothing_ticked_takes_the_highlighted_conference(store):
+    got, _ = pick(store, ["5", "a", "a", "down", "enter", "enter", "enter"])
+    assert got == (["NeurIPS"], "2024-")
+
+
+def test_esc_goes_back_and_n_returns_to_the_years(store):
+    got, _ = pick(store, ["enter", "esc", "down", "enter", "enter", "n", "down", "down", "enter", "enter"])
+    assert got == (["CVPR", "ICCV", "ECCV"], "2017-")
+
+
+def test_quit(store):
+    assert pick(store, ["esc"])[0] is None
+    got, screen = pick(store, ["enter", "q"])
+    assert got is None and "Nothing downloaded" in screen
+
+
+def test_number_keys_pick_directly(store):
+    assert pick(store, ["4", "4", "enter"])[0] == (list(sources.VENUES), "all")
+
+
+def test_an_earlier_choice_is_offered_first(store):
+    got, screen = pick(store, ["enter", "enter", "enter"], {"venues": ["EMNLP", "CVPR"], "years": "2019-2021"})
+    assert got == (["EMNLP", "CVPR"], "2019-2021") and "As before" in screen
+    assert pick(store, ["enter", "enter", "enter"], {"venues": ["CVPR", "ICCV", "ECCV"], "years": "all"})[0] == \
+        (["CVPR", "ICCV", "ECCV"], "all")
+
+
+def test_nothing_to_confirm_when_all_is_stored(store):
+    store.ensure(["ICLR"], [2024, 2025])
+    got, screen = pick(store, ["enter", "enter"], {"venues": ["ICLR"], "years": "2024-2025"})
+    assert got == (["ICLR"], "2024-2025") and "already stored" in screen and "(Y/n)" not in screen
 
 
 def test_pick_draws_plain_symbols_where_the_terminal_lacks_them(store):
     class Latin1(io.StringIO):
         encoding = "latin-1"
     out = Latin1()
-    tui.pick(store, keys=["enter"], out=out, today=TODAY)
+    tui.pick(store, keys=["5", "enter", "enter", "enter"], out=out, today=TODAY)
     out.getvalue().encode("latin-1")  # nothing it can't show
 
 
-def test_ask_as_plain_questions(store):
-    answers = iter(["iclr, cvpr", "2020-2022"])
-    assert tui.ask(store, read=lambda prompt: next(answers), out=io.StringIO(), today=TODAY) == \
-        (["ICLR", "CVPR"], "2020-2022")
-    answers = iter(["", ""])
-    assert tui.ask(store, read=lambda prompt: next(answers), out=io.StringIO(), today=TODAY) == \
-        (["ICML", "NeurIPS", "ICLR"], "2024-")
-    out, answers = io.StringIO(), iter(["acl", "all", "2015", ""])
-    assert tui.ask(store, read=lambda prompt: next(answers), out=out, today=TODAY) == (list(sources.VENUES), "2015")
-    assert "unknown venue 'acl'" in out.getvalue()
+def test_estimates():
+    assert tui._estimate([("ICLR", 2024), ("ICML", 2024)]) == 2260 + 2610
+    assert tui._estimate([("ICML", 2031)]) == tui.PAPERS["ICML"][2026]  # a newer year: like the latest
+    assert tui._about(43250) == "about 43,000" and tui._about(380) == "about 380"
+
+
+def test_ask_as_numbered_questions(store):
+    def answers(*texts):
+        it = iter(texts)
+        return lambda prompt: next(it)
+    out = io.StringIO()
+    assert tui.ask(store, read=answers("", "", ""), out=out, today=TODAY) == (["ICML", "NeurIPS", "ICLR"], "2024-")
+    assert "1) Machine learning" in out.getvalue()
+    assert tui.ask(store, read=answers("5", "iclr cvpr", "2", "n"), out=io.StringIO(), today=TODAY) is None
+    out = io.StringIO()
+    assert tui.ask(store, read=answers("9", "5", "acl", "iclr", "4", ""), out=out, today=TODAY) == (["ICLR"], "all")
+    assert "Type a number from 1 to 5" in out.getvalue() and "unknown venue 'acl'" in out.getvalue()
+
+
+def test_failures_are_grouped_by_cause():
+    errors = [f"CVPR {y}: refused" for y in (2013, 2014, 2015)] + ["ICCV 2025: refused", "ICLR 2017: HTTP 500"]
+    assert tui.group_failures(errors) == ["CVPR 2013-2015, ICCV 2025: refused", "ICLR 2017: HTTP 500"]
 
 
 # ---------------------------------------------------------------- download

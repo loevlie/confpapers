@@ -30,10 +30,11 @@ Requires Python 3.10 or newer; the only dependencies are `requests` and `lxml`. 
 confpapers setup
 ```
 
-`setup` lists the conferences with the years each covers. Pick conferences with the arrow keys and space, and a
-year range (this year, the last 3, 5 or 10 years, or all years) with the left and right arrows. Enter downloads
-them, with a progress bar per conference and the sites fetched in parallel. The last 3 years of ICML, NeurIPS and
-ICLR (about 43,000 papers) download in under a minute. Progress is saved per venue-year, so Ctrl-C is safe.
+`setup` asks three questions: what you work on (machine learning, computer vision, language, everything, or a
+list of conferences you pick), which years (the last 3, 5 or 10, or all), and whether to download, with an estimate
+of the papers. Enter takes the highlighted answer and Esc goes back. The sites download in parallel with a progress
+bar per conference; the last 3 years of ICML, NeurIPS and ICLR (about 43,000 papers) take under a minute. Progress
+is saved per venue-year, so Ctrl-C is safe.
 
 The choice is saved. Run `setup` again to add or remove conferences, and `confpapers sync` with no arguments to
 download what is new since, such as next year's conferences once they are online. A search in a terminal with

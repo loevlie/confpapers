@@ -183,8 +183,8 @@ def _refuse(host: str, r: requests.Response, seconds: float | None) -> Refused:
 def _refusal(host: str, r: requests.Response, seconds: float) -> str:
     minutes = f"{max(1, round(seconds / 60))} minute{'s' * (round(seconds / 60) > 1)}"
     if r.status_code == 403:
-        return (f"{host} is refusing requests (HTTP 403 Forbidden), so it is left alone for the next {minutes}. "
-                "This usually means the site is blocking this network or is down; try again later")
+        return (f"{host} is refusing requests (HTTP 403 Forbidden). It may be blocking this network or be down; "
+                f"it is left alone for {minutes}, so try again later")
     return f"{host} asks clients to wait (HTTP {r.status_code}), so it is left alone for the next {minutes}"
 
 
@@ -1303,7 +1303,20 @@ def _dedupe(papers: list[Paper]) -> list[Paper]:
 
 def _listing(venue: str, year: int) -> list[Paper]:
     if venue in ("CVPR", "ICCV"):
-        papers = cvf(venue, year)
+        try:
+            papers = cvf(venue, year)
+        except requests.RequestException as e:
+            # openaccess.thecvf.com refuses some networks. CVPR's own site lists the papers from 2023 on, without
+            # PDF links; ICCV's doesn't.
+            try:
+                papers = schedule(venue, year) if venue == "CVPR" and year >= 2023 else []
+            except requests.RequestException:
+                papers = []
+            if not papers:
+                raise e
+            warnings.warn(f"{venue} {year}: openaccess.thecvf.com didn't answer, so the conference schedule is used "
+                          f"(titles and authors, no PDF links). Retry later with: confpapers sync {venue} {year} "
+                          "--refresh")
     elif venue.startswith("EMNLP"):
         papers = emnlp(venue, year)
     else:
