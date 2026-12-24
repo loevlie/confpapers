@@ -1,0 +1,72 @@
+name: publish
+
+# Pushing a tag such as v0.1.0 tests and builds confpapers, uploads it to PyPI and makes a GitHub release.
+# The upload uses PyPI's trusted publishing, so no token is stored anywhere: pypi.org must list this
+# repository, this workflow (publish.yml) and the environment "pypi" as a publisher of the project.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: The tag matches the version in pyproject.toml
+        run: |
+          version=$(uv run --no-project --python 3.13 python -c \
+            "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but pyproject.toml says version $version"; exit 1
+          fi
+      - name: Run the offline test suite
+        run: uv run --group dev pytest -q
+      - name: Build
+        run: uv build
+      - name: The wheel installs and runs on its own
+        run: |
+          uv venv --python 3.10 /tmp/check
+          uv pip install --python /tmp/check/bin/python dist/*.whl
+          export CONFPAPERS_HOME=/tmp/confpapers-home
+          /tmp/check/bin/confpapers --version
+          /tmp/check/bin/confpapers skill > /dev/null
+          /tmp/check/bin/confpapers search diffusion -v icml -y 2024 --offline || test $? = 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/confpapers
+    permissions:
+      id-token: write  # for trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: GitHub release with the built files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

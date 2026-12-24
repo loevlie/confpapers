@@ -480,3 +480,9 @@ Each venue is one function in `confpapers/sources.py` that returns `list[Paper]`
 build and test it: `cd core && maturin develop --release && cd .. && pytest tests/test_core.py`, which checks it
 against the pure-Python matcher. Tagging `core-vX.Y.Z` builds the wheels and publishes them
 (`.github/workflows/core.yml`).
+
+To release confpapers itself, set the new version in `pyproject.toml`, commit, and push a tag with that version:
+`git tag v0.2.0 && git push origin v0.2.0`. `.github/workflows/publish.yml` checks that the tag and the version
+agree, runs the tests, builds, installs the wheel on its own to try it, uploads it to PyPI through trusted
+publishing (no token) and makes a GitHub release with the files. A PyPI version can't be uploaded twice, so a
+fix after a release needs a new version.
