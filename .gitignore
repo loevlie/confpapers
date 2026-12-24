@@ -10,8 +10,8 @@ build/
 *.db
 *.db-wal
 *.db-shm
-trend-*.svg
-trend-*.png
-trend-*.html
+/trend-*.svg
+/trend-*.png
+/trend-*.html
 .DS_Store
 core/target/
