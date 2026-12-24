@@ -2,8 +2,9 @@ name: core
 # Wheels for the optional Rust extension (confpapers-core). One abi3 wheel per platform covers Python 3.10+.
 on:
   push:
+    branches: [main]
     paths: ["core/**", "confpapers/citations.py", "tests/test_core.py", ".github/workflows/core.yml"]
-    tags: ["core-v*"]
+    tags: ["core-v*"]  # paths are not checked for tags: a core-v* tag always builds and publishes
   pull_request:
     paths: ["core/**", "confpapers/citations.py", "tests/test_core.py", ".github/workflows/core.yml"]
 
