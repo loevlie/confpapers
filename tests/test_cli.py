@@ -2,6 +2,7 @@
 import inspect
 import io
 import json
+import urllib.parse
 import pkgutil
 import re
 import shlex
@@ -1148,7 +1149,7 @@ def test_wiki_in_an_obsidian_vault(store, capsys, monkeypatch, wiki_home):
     opened = []
     monkeypatch.setattr(wiki, "_launch", lambda url: opened.append(url) or True)
     assert "opened in Obsidian" in run(capsys, "wiki", "--vault", "Research", "--open").err
-    assert opened == ["obsidian://open?path=" + str(root / "index.md").replace(" ", "%20")]
+    assert opened == ["obsidian://open?path=" + urllib.parse.quote(str(root / "index.md"), safe="/")]
     err = run(capsys, "wiki", "--dir", str(wiki_home / "loose"), "--open").err
     assert "isn't in an Obsidian vault yet" in err and "Open folder as vault" in err and len(opened) == 1
     listed["vaults"] = {"a1": listed["vaults"]["a1"]}
