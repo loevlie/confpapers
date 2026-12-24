@@ -29,7 +29,8 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(sources, "fetch", fetch)
     s = Store(tmp_path / "p.db")
     monkeypatch.setattr(cli, "Store", lambda: s)
-    return s
+    yield s
+    s.db.close()
 
 
 def run(capsys, *args):

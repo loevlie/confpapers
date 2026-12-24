@@ -646,7 +646,8 @@ def test_refused_site_is_left_alone(monkeypatch, recwarn):
         sources.http_get("https://blocked.org/b")
     assert asked == ["https://blocked.org/a"] and sources._text("https://fine.org/x") == "<p id='abstract'>Text</p>"
     assert [sources.fetch_details(f"https://blocked.org/p{i}") for i in range(3)] == [("", [])] * 3
-    assert len(recwarn) == 1 and "blocked.org" in str(recwarn[0].message)  # one warning, not one per page
+    told = [str(w.message) for w in recwarn if not issubclass(w.category, ResourceWarning)]
+    assert len(told) == 1 and "blocked.org" in told[0]  # one warning, not one per page
     assert sources.fetch_details("https://fine.org/p") == ("Text", [])
     monkeypatch.setattr(sources, "REFUSED_FOR", 0)  # later on, the site is asked again
     with pytest.raises(sources.Refused):
@@ -746,7 +747,8 @@ def test_robots_txt_read_once_and_honoured(fake_clock, net, recwarn):
                           (1002.25, "https://conf.example/b")]
     assert issubclass(sources.Disallowed, requests.RequestException)  # callers handle it like any failed request
     assert [sources.fetch_details(f"https://conf.example/static/p{i}") for i in range(3)] == [("", [])] * 3
-    assert len(recwarn) == 1 and "robots.txt" in str(recwarn[0].message)  # one warning, not one per page
+    told = [str(w.message) for w in recwarn if not issubclass(w.category, ResourceWarning)]
+    assert len(told) == 1 and "robots.txt" in told[0]  # one warning, not one per page
 
 
 @pytest.mark.parametrize("robots", [404, 500, (200, b"<html>Not here</html>"), requests.ConnectionError("down"),
@@ -982,8 +984,8 @@ def test_unreachable_site_pages_skipped_with_one_warning(fake_clock, net, recwar
     assert [u for _, u in site.asked] == ["https://conf.example/robots.txt"] * (sources.DOWN_AFTER + 1)
     assert fake_clock["sleeps"].count(sources.QUICK_RETRY) == 1
     assert "conf.example" not in sources._robots  # read when it can be, not taken as "allow everything"
-    assert len(recwarn) == 1 and str(recwarn[0].message) == ("can't reach conf.example (no network?); its pages are "
-                                                           "skipped for now")
+    told = [str(w.message) for w in recwarn if not issubclass(w.category, ResourceWarning)]  # not other tests' leftovers
+    assert told == ["can't reach conf.example (no network?); its pages are skipped for now"]
 
 
 # ---------------------------------------------------------------- abstracts: labels and LaTeX
