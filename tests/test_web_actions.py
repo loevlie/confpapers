@@ -401,3 +401,18 @@ def test_serve_names_the_wikis_and_what_the_network_can_do(store, tmp_path, monk
     assert wikis == f"Adding to wikis in {folder.resolve()}" and browsing.startswith("Browsing ")
     assert made[0].wikis == {"Research/confpapers": folder.resolve()} and made[0].actions is remote
     assert ("can open this page and add papers to your Zotero and wikis, and press" in warning) is remote
+
+
+def test_the_lock_is_free_before_the_reply(start, tmp_path, monkeypatch):
+    # A reply sent while the action still held its lock let a quick next click get "409 already busy".
+    httpd, base = start(wikis=[tmp_path / "w"])
+    held = []
+    send = web.Handler._send
+
+    def spy(self, status, *a, **k):
+        held.append(httpd.locks["/api/wiki"].locked())
+        return send(self, status, *a, **k)
+    monkeypatch.setattr(web.Handler, "_send", spy)
+    ok = post(base, "/api/wiki", {"ids": ["iclr24-diff"], "wiki": f"{tmp_path.name}/w"})
+    bad = post(base, "/api/wiki", {"ids": ["iclr24-diff"], "wiki": "no such wiki"})
+    assert ok[0] == 200 and bad[0] == 400 and held == [False, False]  # free for a success and an error

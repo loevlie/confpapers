@@ -506,11 +506,16 @@ class Handler(BaseHTTPRequestHandler):
         lock = self.server.locks[path]
         if not lock.acquire(blocking=False):  # one at a time of each kind, even from two tabs
             return self._error(409, f"already {doing}; wait for that to finish")
+        held = [lock]
+
+        def done() -> None:  # free the lock once the work is done, before the reply: the next click may follow it
+            while held:
+                held.pop().release()
         try:
             self._run({"/api/abstracts": api_abstracts, "/api/zotero": api_zotero,
-                       "/api/wiki": partial(api_wiki, wikis=self.server.wikis)}[path], body)
+                       "/api/wiki": partial(api_wiki, wikis=self.server.wikis)}[path], body, done)
         finally:
-            lock.release()
+            done()
 
     def _trusted(self) -> bool:
         """Refuse other websites: a foreign Host (DNS rebinding) and requests made from another site's page."""
@@ -533,12 +538,17 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _run(self, route, arg) -> None:
+    def _run(self, route, arg, done=None) -> None:
+        """Reply with route(store, arg); done(), if given, is called when route returns or raises."""
         store = pieces = None
         try:
             try:
                 store = Store(self.server.db_path)
-                result = route(store, arg)
+                try:
+                    result = route(store, arg)
+                finally:
+                    if done:
+                        done()
                 if isinstance(result, dict):
                     result = (json.dumps(result, ensure_ascii=False).encode(errors="replace"),
                               {"Content-Type": "application/json; charset=utf-8"})
