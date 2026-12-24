@@ -725,31 +725,20 @@ def is_wiki(folder) -> bool:
 
 
 def _config_file() -> Path:
-    from .store import home
-    return home() / "config.json"
+    from .store import config_file
+    return config_file()
 
 
 def _config() -> dict:
-    path = _config_file()
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} isn't a JSON object; fix or delete it")
-    return data
+    from .store import settings
+    return settings()
 
 
 def set_default(root) -> Path:
     """Save root as the wiki to use when none is named, as {"wiki": path} in <CONFPAPERS_HOME>/config.json (other
     settings there are kept). Returns the file's path."""
-    path, data = _config_file(), _config()
-    data["wiki"] = os.path.abspath(Path(root).expanduser())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    return path
+    from .store import save_settings
+    return save_settings(wiki=os.path.abspath(Path(root).expanduser()))
 
 
 def choose(dir=None, vault=None, cwd=None) -> tuple[Path, str]:

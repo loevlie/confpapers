@@ -160,7 +160,7 @@ def test_help_examples_parse():
     examples = [shlex.split(part)[1:] for line in
                 (cli.EXAMPLES + "\n" + cli.QUERY_NOTES + "\n" + cli.CITE_NOTES + "\n" + cli.WIKI_NOTES).splitlines()
                 if line.startswith("  confpapers ") for part in line.strip().split("  ")[0].split(" | ")]
-    assert len(examples) == 20
+    assert len(examples) == 21
     for argv in examples:
         cli.parser().parse_args(argv)
     assert "=agentic" in cli.QUERY and "-=agentic" in cli.QUERY and "-aKaiming" in cli.QUERY_NOTES

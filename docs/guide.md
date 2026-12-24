@@ -1,10 +1,10 @@
 # confpapers guide
 
 confpapers stores the official paper lists of ICML, NeurIPS, ICLR, CVPR, ICCV, ECCV and EMNLP in a local SQLite
-file with a full-text index. A venue-year is downloaded the first time you search it; after that, searches run
-offline in milliseconds. It works from the command line, a local web page and Python.
+file with a full-text index. You choose which conferences and years to keep; after they are downloaded, searches
+run offline in milliseconds. It works from the command line, a local web page and Python.
 
-**Contents:** [Install](#install) · [Searching](#searching) · [Output](#output) · [Citations](#citations) ·
+**Contents:** [Install](#install) · [Setup](#setup) · [Searching](#searching) · [Output](#output) · [Citations](#citations) ·
 [Similar papers and trends](#similar-papers-and-trends) · [PDFs](#pdfs) · [Reference lists](#reference-lists) ·
 [Zotero](#zotero) · [Web page](#web-page) · [Research wiki](#research-wiki) · [Offline use](#offline-use) ·
 [Python](#python) · [Coverage and sources](#coverage-and-sources) · [Caveats](#caveats) · [Data](#data) ·
@@ -21,6 +21,28 @@ Requires Python 3.10 or newer; the only dependencies are `requests` and `lxml`. 
 `uv tool install --editable .`
 
 `confpapers -h` lists the commands and `confpapers COMMAND -h` a command's options.
+
+## Setup
+
+```sh
+confpapers setup
+```
+
+`setup` lists the conferences with the years each covers. Pick conferences with the arrow keys and space, and a
+year range (this year, the last 3, 5 or 10 years, or all years) with the left and right arrows. Enter downloads
+them, with a progress bar per conference and the sites fetched in parallel. The last 3 years of ICML, NeurIPS and
+ICLR (about 43,000 papers) download in under a minute. Progress is saved per venue-year, so Ctrl-C is safe.
+
+The choice is saved. Run `setup` again to add or remove conferences, and `confpapers sync` with no arguments to
+download what is new since, such as next year's conferences once they are online. A search in a terminal with
+nothing stored starts `setup` first.
+
+Outside a terminal (scripts, CI, coding agents), name the choice:
+
+```sh
+confpapers setup -v icml neurips iclr -y 2024-2026
+confpapers setup -v all -y all
+```
 
 ## Searching
 
@@ -77,7 +99,8 @@ Papers without a stored abstract match only on their titles, and the tool says w
 the papers shown. [Coverage](#coverage-and-sources) lists which venues include abstracts.
 
 ```sh
-confpapers sync all 2020-2026     # download ahead of time
+confpapers sync all 2020-2026     # download these ahead of time
+confpapers sync                   # download what setup chose that is new
 confpapers status                 # what is stored, per venue-year
 ```
 

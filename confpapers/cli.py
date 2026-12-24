@@ -220,8 +220,14 @@ def _scope(store, a) -> tuple[list[str], list[int]]:
             if not any((v, y) in have for v in venues for y in years):
                 raise SystemExit(1)
     elif not store.synced():
-        raise SystemExit("error: nothing downloaded yet; name a venue and a year (confpapers search diffusion -v ICLR "
-                         "-y 2024) or download ahead (confpapers sync ICLR 2024)")
+        from . import tui
+        if not tui.interactive() or _is_offline():
+            raise SystemExit("error: nothing downloaded yet; run confpapers setup to choose conferences and years, "
+                             "or name them: confpapers search diffusion -v ICLR -y 2024")
+        log("Nothing is downloaded yet. Choose what to keep on this computer, then the search runs.")
+        a.venue = a.year = None
+        if not _setup(store, a, tips=False) or not store.synced():
+            raise SystemExit(1)
     return venues, years
 
 
@@ -439,6 +445,11 @@ def cmd_sync(store, a) -> None:
     import requests
 
     from .text import parse_years
+    if not a.venues and a.years is None:
+        return _update(store, a)
+    if not a.venues or a.years is None:
+        raise SystemExit("error: name venues and years (confpapers sync ICLR 2024), or nothing at all to update "
+                         "what confpapers setup chose")
     venues, years = _venues(a.venues), parse_years(a.years)
     have = {} if a.refresh else store.synced()
     stored = [f"{v} {y} ({have[v, y][0]:,} papers)" for v in venues for y in years if (v, y) in have]
@@ -449,6 +460,80 @@ def cmd_sync(store, a) -> None:
         _ensure(store, venues, years, _all(a.venues), a.refresh)
     except (requests.RequestException, RuntimeError):  # ensure logged it and saved the rest
         raise SystemExit(1)
+
+
+def _update(store, a) -> None:
+    """sync with no arguments: download what setup chose that isn't stored, up to next year's conferences."""
+    import requests
+
+    from . import tui
+    from .store import settings
+    saved = settings().get("setup")
+    if not saved:
+        raise SystemExit("error: nothing chosen yet; run confpapers setup, or name venues and years: "
+                         "confpapers sync ICLR 2024")
+    venues, last = saved["venues"], tui.latest_year() + 1  # next year's lists can appear early
+    years = tui.resolve_years(saved["years"], last)
+    if not store.missing(venues, years, refresh=a.refresh):
+        return log(f"up to date: {', '.join(venues)}, {tui.years_label(saved['years'], last - 1)}")
+    if tui.interactive() and not a.refresh:
+        if tui.download(store, venues, years, tips=False):
+            raise SystemExit(1)
+        return
+    try:
+        _ensure(store, venues, years, True, a.refresh)
+    except (requests.RequestException, RuntimeError):  # ensure logged it and saved the rest
+        raise SystemExit(1)
+
+
+def _setup_choice(store, a):
+    """(venues, saved form of the years) from -v and -y, the picker, or plain questions; None if the user quit."""
+    from . import tui
+    from .store import settings
+    saved, last = settings().get("setup") or {}, tui.latest_year()
+    if a.venue or a.year:
+        venues = _venues(a.venue) if a.venue else saved.get("venues") or tui.DEFAULT_VENUES
+        if not a.year:
+            return venues, saved.get("years") or f"{last - 2}-"
+        if [y.lower() for y in a.year] == ["all"]:
+            return venues, "all"
+        return venues, tui.years_spec(_years(a), last)
+    if tui.interactive():
+        return tui.pick(store, saved)
+    if sys.stdin.isatty():
+        return tui.ask(store, saved)
+    raise SystemExit("error: outside a terminal, name the conferences and years: "
+                     "confpapers setup -v icml neurips iclr -y 2024-2026")
+
+
+def _setup(store, a, tips: bool = True) -> bool:
+    """Choose, save the choice, and download. False if the user quit."""
+    import requests
+
+    from . import tui
+    from .store import save_settings
+    choice = _setup_choice(store, a)
+    if choice is None:
+        return False
+    venues, spec = choice
+    save_settings(setup={"venues": venues, "years": spec})
+    last = tui.latest_year()
+    years = tui.resolve_years(spec, last)
+    if tui.interactive():
+        if tui.download(store, venues, years, tips=tips):
+            raise SystemExit(1)
+        return True
+    log(f"downloading {', '.join(venues)}, {tui.years_label(spec, last)}")
+    try:
+        _ensure(store, venues, years, True)
+    except (requests.RequestException, RuntimeError):  # ensure logged it and saved the rest
+        raise SystemExit(1)
+    return True
+
+
+def cmd_setup(store, a) -> None:
+    _needs_network("setup")
+    _setup(store, a)
 
 
 def _abstracts(store, papers) -> None:
@@ -870,6 +955,7 @@ def cmd_serve(store, a) -> None:
 # ---------------------------------------------------------------- parser
 
 EXAMPLES = """examples:
+  confpapers setup                                       choose conferences and years to download
   confpapers search diffusion -v ICLR -y 2024            downloads ICLR 2024 on first use
   confpapers search -a "Kaiming He" -v all -y 2023-2025 --compact
   confpapers search "in-context learning" -v icml neurips -y 2024 -o icl.bib
@@ -914,6 +1000,24 @@ with their value attached still work when the value can't be a word: -vICML,
 --exclude WORD always excludes."""
 
 
+class _VenuesThenYears(argparse.Action):
+    """sync's venues take every word when years is optional; a last word that reads as years goes to years."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        values = list(values or [])
+        if values and re.fullmatch(r"[\d,:.\s-]+", values[-1]):
+            namespace.years = values.pop()
+        setattr(namespace, self.dest, values)
+
+
+class _KeepYears(argparse.Action):
+    """Years given, or left as _VenuesThenYears found them."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values is not None or getattr(namespace, self.dest, None) is None:
+            setattr(namespace, self.dest, values)
+
+
 def parser() -> argparse.ArgumentParser:
     raw = argparse.RawDescriptionHelpFormatter
     ap = argparse.ArgumentParser(prog="confpapers", epilog=EXAMPLES, formatter_class=raw,
@@ -923,6 +1027,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--offline", action="store_true",
                     help="use only what is stored and never the network (also CONFPAPERS_OFFLINE=1)")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    s = sub.add_parser("setup", help="choose the conferences and years to keep, and download them",
+                       description="Choose the conferences and years to keep on this computer, then download them. "
+                                   "In a terminal it shows a picker; elsewhere, name them with -v and -y. The choice "
+                                   "is saved, so confpapers sync with no arguments later adds new years.")
+    _scope_options(s, year_help="2024, 2020-2026, or all")
+    s.set_defaults(run=cmd_setup)
 
     s = sub.add_parser("search", help="find papers; downloads each venue-year on first use", formatter_class=raw,
                        epilog=QUERY_NOTES,
@@ -1085,11 +1196,13 @@ def parser() -> argparse.ArgumentParser:
                    help="write it to ~/.claude/skills/confpapers/SKILL.md, for all your projects")
     s.set_defaults(run=cmd_skill, uses_store=False)
 
-    s = sub.add_parser("sync", help="download paper lists ahead of time",
+    s = sub.add_parser("sync", help="download paper lists ahead of time, or update what setup chose",
                        description="Download the paper lists of these venues and years, so later commands can work "
-                                   "offline. Venue-years already stored are skipped unless --refresh is given.")
-    s.add_argument("venues", nargs="+", help=f"{', '.join(VENUES)}, or all")
-    s.add_argument("years", help="2024, 2020-2023, or 2019,2022-2024")
+                                   "offline. With no arguments, download what confpapers setup chose that isn't "
+                                   "stored yet, such as a new year. Venue-years already stored are skipped unless "
+                                   "--refresh is given.")
+    s.add_argument("venues", nargs="*", action=_VenuesThenYears, help=f"{', '.join(VENUES)}, or all")
+    s.add_argument("years", nargs="?", action=_KeepYears, help="2024, 2020-2023, or 2019,2022-2024")
     s.add_argument("--refresh", action="store_true",
                    help="download again even if stored (abstracts and authors fetched one by one are kept)")
     s.set_defaults(run=cmd_sync)

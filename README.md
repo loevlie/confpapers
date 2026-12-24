@@ -21,9 +21,16 @@ uv tool install confpapers        # or: pipx install confpapers
 
 Not on PyPI yet? `uv tool install git+https://github.com/loevlie/confpapers`
 
+Then choose the conferences and years to keep. `setup` downloads them with a progress bar per conference:
+
+```sh
+confpapers setup
+```
+
 ## Usage
 
 ```sh
+confpapers search "sparse autoencoders"                                # everything you chose
 confpapers search "sparse autoencoders" -v icml -y 2025                # downloads ICML 2025 on first use
 confpapers search diffusion -v neurips -y 2024 -P oral                 # NeurIPS 2024 orals
 confpapers search -a "Kaiming He" -v icml neurips iclr -y 2020-2026    # one author's papers

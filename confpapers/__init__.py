@@ -20,7 +20,7 @@ __all__ = ["papers", "cited_by", "references", "similar", "trend", "plot_trend",
            "cite", "get", "Results", "paper_links", "Store", "Paper", "VENUES", "NotAvailable", "Ambiguous", "OverBudget"]
 _LAZY = {"Store": "store", "Paper": "sources", "VENUES": "sources", "NotAvailable": "sources",
          "Ambiguous": "citations", "OverBudget": "citations", "Results": "display", "paper_links": "display"}
-_SUBMODULES = {"citations", "cli", "display", "export", "plot", "refs", "sources", "store", "text", "web", "wiki", "zotero"}
+_SUBMODULES = {"citations", "cli", "display", "export", "plot", "refs", "sources", "store", "text", "tui", "web", "wiki", "zotero"}
 
 
 def __getattr__(name: str):

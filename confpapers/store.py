@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import sqlite3
+import tempfile
 import threading
 import warnings
 from collections import Counter
@@ -86,6 +87,40 @@ we well were what when where whether which while who whose why will with within 
 def home() -> Path:
     """Folder of the store: $CONFPAPERS_HOME, else ~/.confpapers."""
     return Path(os.environ.get("CONFPAPERS_HOME", "~/.confpapers")).expanduser()
+
+
+def config_file() -> Path:
+    return home() / "config.json"
+
+
+def settings() -> dict:
+    """The saved settings in <CONFPAPERS_HOME>/config.json: the default wiki, the setup choice. {} if none."""
+    path = config_file()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} isn't a JSON object; fix or delete it")
+    return data
+
+
+def save_settings(**changes) -> Path:
+    """Save these settings, keeping the others. Returns the file's path."""
+    path, data = config_file(), settings()
+    data.update(changes)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config.json.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)  # a crash never leaves half a file
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return path
 
 
 def _as_list(x) -> list:
@@ -258,14 +293,43 @@ class Store:
             self.db.execute("DELETE FROM unavailable WHERE venue=? AND year=?", (venue, year))
         return len(papers)
 
-    def ensure(self, venues, years, log: Callable[[str], None] = lambda s: None, refresh: bool = False) -> None:
+    def ensure(self, venues, years, log: Callable[[str], None] = lambda s: None, refresh: bool = False,
+               done: Callable[[str, int, int | None], None] = lambda v, y, n: None) -> None:
         """Download whichever of these venue-years are missing (all of them with refresh).
 
         venues may be "all"; years anything parse_years reads. Venue-years that don't exist are logged and
         skipped. Different sites download in parallel. Failures are logged and, once the rest are saved, the
         first is raised. A venue-year that had no papers online is skipped for a day (a week if it is two or more
-        years back) unless refresh is set.
+        years back) unless refresh is set. done(venue, year, papers) is called as each download finishes, with
+        papers 0 if none were online and None if it failed.
         """
+        todo = self.missing(venues, years, log, refresh)
+        if not todo:
+            return
+        what = ", ".join(f"{v} {y}" for v, y in todo) if len(todo) < 6 else f"{len(todo)} venue-years"
+        log(f"downloading {what} ...")
+        error = None
+        for v, y, result in _download(todo):
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                n = self._save(v, y, result)
+                log(f"  {v} {y}: {n} papers")
+                done(v, y, n)
+            except NotAvailable as e:
+                self._unavailable(v, y, e)
+                log(f"skipped: {e}")
+                done(v, y, 0)
+            except Exception as e:
+                log(f"  failed: {v} {y}: {e}")
+                done(v, y, None)
+                error = error or e
+        if error:
+            raise error
+
+    def missing(self, venues, years, log: Callable[[str], None] = lambda s: None,
+                refresh: bool = False) -> list[tuple[str, int]]:
+        """The (venue, year) pairs ensure() would download, as it chooses them."""
         have, todo, now = self.synced(), [], datetime.now(timezone.utc)
         empty = {} if refresh else {(v, y): (reason, datetime.fromisoformat(at)) for v, y, reason, at in
                                     self.db.execute("SELECT venue, year, reason, at FROM unavailable")}
@@ -283,24 +347,7 @@ class Store:
                     log(f"skipped: {reason} (checked {_ago(at)}; sync --refresh checks again)")
                     continue
                 todo.append((v, y))
-        if not todo:
-            return
-        what = ", ".join(f"{v} {y}" for v, y in todo) if len(todo) < 6 else f"{len(todo)} venue-years"
-        log(f"downloading {what} ...")
-        error = None
-        for v, y, result in _download(todo):
-            try:
-                if isinstance(result, BaseException):
-                    raise result
-                log(f"  {v} {y}: {self._save(v, y, result)} papers")
-            except NotAvailable as e:
-                self._unavailable(v, y, e)
-                log(f"skipped: {e}")
-            except Exception as e:
-                log(f"  failed: {v} {y}: {e}")
-                error = error or e
-        if error:
-            raise error
+        return todo
 
     # ---- query
 

@@ -19,8 +19,9 @@ papers and citations from it, not from memory. `confpapers COMMAND -h` lists a c
   Read stderr too: it says when a search could see only titles.
 - Exit status 1 means nothing matched (`search`, when stdout isn't a terminal) or something wasn't found (`get`,
   `cite`, `wiki --id`). Papers that were found are still printed.
-- These go online and can take minutes: `abstracts`, `sync`, `pdf`, `cited-by`, `references`, and a search that
-  names venue-years not yet stored. Ask before fetching abstracts or PDFs for many papers. `--offline` (anywhere
+- These go online and can take minutes: `abstracts`, `sync`, `setup`, `pdf`, `cited-by`, `references`, and a
+  search that names venue-years not yet stored. `setup` without `-v` and `-y` is an interactive picker for the
+  user; don't run it yourself. Ask before fetching abstracts or PDFs for many papers. `--offline` (anywhere
   on the line) or `CONFPAPERS_OFFLINE=1` uses only what is stored.
 
 ## Search

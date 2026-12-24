@@ -1089,7 +1089,7 @@ function drawFetch() {
 
 function emptyMessage() {
   const d = el("li", "empty");
-  d.textContent = !meta.total ? "No papers stored yet. Run confpapers sync ICLR 2024 (or another venue and year), then reload."
+  d.textContent = !meta.total ? "No papers stored yet. Run confpapers setup to choose conferences and years, then reload."
     : like ? "No similar papers in these filters. Similarity comes from distinctive words in the title and abstract, "
              + "so a paper without a stored abstract has little to match on."
     : "No papers match. Try fewer words, OR, a prefix like learn*, or fewer filters.";
