@@ -247,7 +247,7 @@ def test_exclude_option(store, capsys):
 def test_search_exports_every_format(store, capsys, tmp_path, ext, check):
     path = tmp_path / f"out{ext}"
     _, err = run(capsys, "search", "diffusion", "-y", "2024", "-o", str(path))
-    assert check(path.read_text()) and f"wrote 3 papers to {path}" in err
+    assert check(path.read_text(encoding="utf-8")) and f"wrote 3 papers to {path}" in err
 
 
 def test_search_format_to_stdout_and_bad_extension(store, capsys, tmp_path):
@@ -323,7 +323,7 @@ def test_cited_by_and_references(store, capsys, monkeypatch, tmp_path):
     assert calls[-1]["max_requests"] == 100 and "60 references in OpenAlex; 58 of them have records" in err
     assert len(out.splitlines()) == 1 and "showing 1 of 1 references" in err
     _, err = run(capsys, "references", "W1", "-o", str(tmp_path / "refs.ris"))
-    assert (tmp_path / "refs.ris").read_text().startswith("TY  - CPAPER") and "wrote 1 papers" in err
+    assert (tmp_path / "refs.ris").read_text(encoding="utf-8").startswith("TY  - CPAPER") and "wrote 1 papers" in err
 
 
 def test_citation_errors(store, capsys, monkeypatch):
@@ -393,7 +393,7 @@ def test_trend(store, capsys, tmp_path):
     assert lines[1].split()[:3] == ["2023", "1", "50.0%"] and "2 66.7%" in lines[2]
     assert "only their titles were matched" in err and "--title" in err
     run(capsys, "trend", "diffusion", "-P", "oral", "-o", str(tmp_path / "t.csv"))
-    assert (tmp_path / "t.csv").read_text().splitlines()[1] == "ICLR,2024,1,1,1.0000"
+    assert (tmp_path / "t.csv").read_text(encoding="utf-8").splitlines()[1] == "ICLR,2024,1,1,1.0000"
     out, _ = run(capsys, "trend", "-a", "Kaiming He", "-f", "csv")
     assert out.splitlines()[0] == "venue,year,papers,total,share"
 
@@ -482,7 +482,7 @@ def test_third_party_text_cannot_drive_the_terminal(store, capsys, monkeypatch, 
         assert "Evil" in out + err and not _raw(out + err), args
     for ext in (".html", ".md", ".bib", ".ris", ".csv", ".json", ".jsonl", ".txt"):
         run(capsys, "search", "evil", "-o", str(tmp_path / f"x{ext}"))
-        assert not _raw((tmp_path / f"x{ext}").read_text()), ext
+        assert not _raw((tmp_path / f"x{ext}").read_text(encoding="utf-8")), ext
 
     # pdf: the list of papers to open in a browser
     monkeypatch.setattr(cli, "time", Clock())
@@ -650,7 +650,7 @@ def test_trend_plot(store, capsys, tmp_path, monkeypatch):
 
 def test_plot_trend_api(store, tmp_path):
     path = cp.plot_trend("diffusion", "ICLR", 2024, tmp_path / "x.html", store=store)
-    assert path == tmp_path / "x.html" and "<svg" in path.read_text()
+    assert path == tmp_path / "x.html" and "<svg" in path.read_text(encoding="utf-8")
 
 
 def test_all_venues_collapses_skipped_years(capsys):

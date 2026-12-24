@@ -472,9 +472,9 @@ def test_results_html_and_save(tmp_path):
     for name in ("x.bib", "x.html", "x.md", "x.csv", "x.json", "x.ris", "x.txt"):
         path = r.save(tmp_path / name)
         assert path.exists() and path.stat().st_size > 0
-    page = (tmp_path / "x.html").read_text()
+    page = (tmp_path / "x.html").read_text(encoding="utf-8")
     assert page.count("<article") == 62 and "<title>Papers matching “diffusion”</title>" in page
-    assert r.save(tmp_path / "plain.out", fmt="bibtex").read_text().startswith("@")
+    assert r.save(tmp_path / "plain.out", fmt="bibtex").read_text(encoding="utf-8").startswith("@")
     with pytest.raises(ValueError):
         r.save(tmp_path / "x.docx")
 

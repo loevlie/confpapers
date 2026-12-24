@@ -100,8 +100,8 @@ def test_venue_colors_are_fixed_per_venue():
 
 def test_save_svg_html_and_names(tmp_path):
     p = plot.save_trend(ROWS, tmp_path / "t.svg", "diffusion")
-    parse(p.read_text())
-    h = plot.save_trend(ROWS, tmp_path / "t.html", "diffusion <b>").read_text()
+    parse(p.read_text(encoding="utf-8"))
+    h = plot.save_trend(ROWS, tmp_path / "t.html", "diffusion <b>").read_text(encoding="utf-8")
     assert "<svg" in h and "<table>" in h and "<script" not in h and "default-src 'none'" in h
     assert "diffusion &lt;b&gt;" in h
     assert plot.save_trend(ROWS, tmp_path / "noext", "x").suffix == ".svg"

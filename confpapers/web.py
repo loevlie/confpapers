@@ -441,6 +441,8 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second program bind a port that is in use, so ask for the port to ourselves.
+    allow_reuse_address = sys.platform != "win32"
     request_queue_size = 64  # the default of 5 resets connections when a page fires several requests at once
 
     def __init__(self, host: str, port: int, db_path):
@@ -465,6 +467,8 @@ class Server(ThreadingHTTPServer):
             return name in (me, me.split(".")[0] + ".local")
 
     def server_bind(self) -> None:  # HTTPServer's version looks up the host name, which can take seconds
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
@@ -478,7 +482,8 @@ def make_server(host: str = "127.0.0.1", port: int = 8765, store: Store | None =
     try:
         return Server(host, port, path)
     except OSError as e:
-        if e.errno == errno.EADDRINUSE:
+        # Windows says 10048 (in use) or 10013 (another program holds the port exclusively)
+        if e.errno == errno.EADDRINUSE or getattr(e, "winerror", None) in (10048, 10013):
             raise OSError(e.errno, f"port {port} is already in use (is confpapers serve already running?); "
                                    "choose another port") from None
         raise
